@@ -1,122 +1,86 @@
 # AegisCode — System Architecture
 
-## 1. Executive Summary
+## 1. Service Boundaries & Topology
 
-AegisCode is an enterprise-grade AI Software Engineering Platform that coordinates specialized autonomous agents (Supervisor, Researcher, Coder, Tester, Security, Reviewer) to inspect GitHub repositories, plan modifications, execute edits in isolated execution sandboxes, run regression suites, verify security guardrails, obtain human approvals for high-risk operations, and submit clean GitHub Pull Requests.
+AegisCode separates user interaction, API orchestration, durable execution, and untrusted repository computation across four distinct boundaries:
 
----
-
-## 2. High-Level System Architecture
-
-```
-                                DEVELOPER
-                                    │
-                                    ▼
-                         ┌──────────────────────┐
-                         │   Next.js Frontend   │
-                         │    (Vercel Host)     │
-                         └──────────┬───────────┘
-                                    │ HTTPS / SSE
-                                    ▼
-                         ┌──────────────────────┐
-                         │   FastAPI Backend    │
-                         │    (Render Host)     │
-                         └──────────┬───────────┘
-                                    │
-             ┌──────────────────────┼──────────────────────┐
-             ▼                      ▼                      ▼
-      MongoDB Atlas          Event Broadcaster      Execution Engine
-   (Source of Truth)        (SSE Event Stream)      (Sandboxed Runner)
-             │                      │                      │
-             │                      └──────────┐           │
-             │                                 │           ▼
-             │                                 │   LangGraph Orchestrator
-             │                                 │   (Supervisor Agent)
-             │                                 │           │
-             │                    ┌────────────┴───────────┼──────────────────────┐
-             │                    ▼                        ▼                      ▼
-             │             Research Agent             Coding Agent          Testing Agent
-             │                    │                        │                      │
-             │                    └────────────────────────┼──────────────────────┘
-             │                                             ▼
-             │                                       Security Agent
-             │                                             │
-             │                                             ▼
-             │                                        Review Agent
-             │                                             │
-             │                                             ▼
-             │                                       Policy Engine
-             │                                             │
-             │                              ┌──────────────┴──────────────┐
-             │                              ▼                             ▼
-             │                       Human Approval                 Auto Continue
-             │                              │                             │
-             └──────────────────────────────┴──────────────┬──────────────┘
-                                                           ▼
-                                                   GitHub Pull Request
-```
+1. **Web Client (`apps/web` — Next.js 15 App Router):**
+   - Renders landing, auth, onboarding, dashboard, repository browser, task creation & inspection, approval center, pull requests, agent telemetry, history, and governance settings.
+   - Communicates exclusively via HTTPS JSON + authenticated Server-Sent Events (`/api/tasks/{id}/events/stream`) to FastAPI (`NEXT_PUBLIC_API_URL`). Zero secrets or direct database credentials exist in the browser bundle.
+2. **Control Plane API (`services/api/` — FastAPI):**
+   - Handles authentication (`bcrypt` + JWT with unique `jti`), token revocation (`revoked_tokens`), verified Google OAuth, strict tenant RBAC (`require_org_role`), GitHub App & PAT synchronization, HMAC webhook verification + replay checks (`webhook_deliveries`), task queueing, approval transitions, and readiness telemetry (`/health`, `/ready`).
+   - Does **not** run long-lived workflows on HTTP requests (`RUN_EMBEDDED_WORKER=false` in production).
+3. **Durable Background Worker (`services/worker/main.py`):**
+   - Polls MongoDB (`tasks`) and atomically acquires claims using `find_one_and_update` on `QUEUED`, `CREATED`, or stale-lease in-progress tasks (`locked_by=None` or `heartbeat_at < stale_threshold`).
+   - Emits periodic heartbeats (`HEARTBEAT_INTERVAL_SECONDS=5`) and releases locks cleanly on completion, pause (`WAITING_FOR_PLAN_APPROVAL` / `WAITING_FOR_APPROVAL`), or crash recovery.
+4. **Isolated Execution Sandbox (`sandbox/` — E2B in Production):**
+   - Ephemeral remote micro-VMs (`E2BSandboxProvider`) with network disabled by default (`allow_internet=False`) and zero host/control-plane credentials mounted.
+   - All codebase files are hydrated into the sandbox via authenticated backend API archive download (`GitHubAppClient.download_archive_files`) without injecting GitHub tokens into sandbox `git` config or environment variables.
+   - `SANDBOX_PROVIDER=e2b` is strictly enforced in production (`ENVIRONMENT=production` fails closed on misconfiguration).
 
 ---
 
-## 3. Core Component Responsibilities
+## 2. Validated Workflow State Machine
 
-### 3.1 Frontend Web Application (`apps/web`)
+Both standard engineering tasks (`engineering_task`) and Full Repository Health Audits (`full_repository_health_audit` in `audit_only` or `audit_and_fix` mode) enforce `VALID_TRANSITIONS`. In `audit_only`, coding/repair/branch/PR stages are omitted so zero repository mutations occur.
 
-- **Technology**: Next.js 15+ (App Router), React 19, TypeScript, Tailwind CSS.
-- **Role**: Responsive, developer-first command center. Provides repository authorization, task drafting with natural language constraints, realtime streaming execution timelines, unified side-by-side diff viewers, human approval center, and observability dashboards.
+```
+CREATED -> QUEUED -> REPOSITORY_ANALYSIS -> PLANNING
+  |-- (requires plan approval) --> WAITING_FOR_PLAN_APPROVAL -- (approve) --> IMPLEMENTATION
+  '-- (direct) -------------------------------------------------------------> IMPLEMENTATION
 
-### 3.2 Backend API Gateway (`services/api`)
+IMPLEMENTATION -> TESTING
+  |-- (test failure & repair_count < max_repairs) --> REPAIRING -> TESTING
+  '-- (tests pass or skipped for docs_only) -------> SECURITY_REVIEW -> CODE_REVIEW
 
-- **Technology**: Python 3.14, FastAPI, Pydantic v2, Motor (Async MongoDB).
-- **Role**: API routing, authentication (JWT/OAuth), role-based access control (RBAC), multi-tenant organization boundaries, task dispatching, GitHub App webhook verification, and SSE streaming.
+CODE_REVIEW
+  |-- (requires execution approval) --> WAITING_FOR_APPROVAL -- (approve) --> CREATING_BRANCH
+  '-- (auto-approved low risk) ---------------------------------------------> CREATING_BRANCH
 
-### 3.3 Agent Orchestration (`orchestration/`)
+CREATING_BRANCH -> COMMITTING -> CREATING_PULL_REQUEST -> COMPLETED
+```
 
-- **Technology**: LangGraph state machine with deterministic checkpointer.
-- **Role**: State-driven execution. Ensures that tasks transition through verified phases (`PLANNING` -> `RESEARCHING` -> `CODING` -> `TESTING` -> `REPAIRING` -> `SECURITY_REVIEW` -> `CODE_REVIEW` -> `POLICY_CHECK` -> `PR_CREATION`). Prevents infinite loops through bounded iterations.
-
-### 3.4 Execution Sandboxing (`sandbox/`)
-
-- **Technology**: Pluggable `SandboxProvider` (Local Docker Sandbox, Remote Container Provider, and restricted Process Sandbox).
-- **Role**: Runs untrusted code, compiles projects, and executes tests in ephemeral containers with strict CPU/memory limits, read-only mounts, network restrictions, and command allowlists.
-
-### 3.5 Interoperability Layer (`mcp/` & `a2a/`)
-
-- **Model Context Protocol (MCP)**: Standardized gateway exposing workspace tools, git actions, terminal commands, and documentation lookups with policy enforcement.
-- **Agent-to-Agent (A2A)**: Protocol layer implementing Agent Cards, capability negotiation, and secure delegation with third-party external agents.
+Terminal states reachable on cancellation, policy block, or exhausted failures:
+- `COMPLETED` (immutable)
+- `FAILED` (recoverable via `retry` -> `QUEUED`)
+- `BLOCKED` (security/policy block; recoverable via `retry` -> `QUEUED`)
+- `CANCELLED` (user or reviewer rejection; recoverable via `retry` -> `QUEUED`)
 
 ---
 
-## 4. End-to-End Task Lifecycle
+## 3. Conditional 8-Agent Roster & Checkpointing
 
-```text
-[User Request] 
-      ↓
-[Auth & RBAC Check] 
-      ↓
-[Input Guardrails & Prompt Injection Filter]
-      ↓
-[Task State Persisted to MongoDB (status: CREATED)]
-      ↓
-[Supervisor Generates Structured Plan]
-      ↓
-[Researcher Explores Repository & Analyzes Call Graph]
-      ↓
-[Coder Generates Minimal AST/Patch in Sandbox]
-      ↓
-[Tester Runs Test Commands in Sandbox]
-      ├─ Failure? → [Diagnostic Analysis] → [Bounded Repair Loop (Max 3)]
-      └─ Passed  → Continue
-      ↓
-[Security Agent Scans for Secrets, Injections, SSRF, & AST Violations]
-      ↓
-[Review Agent Evaluates Scope, Quality, and Architecture]
-      ↓
-[Policy Engine Evaluates Risk Matrix]
-      ├─ High Risk? → [Pause Task -> WAITING_FOR_APPROVAL -> Human Signs Off]
-      └─ Low Risk  → Auto-Approve
-      ↓
-[Git Engine Creates Branch, Commits Verified Tree, Opens Pull Request]
-      ↓
-[Task State Persisted as COMPLETED with Audit Log]
-```
+`SupervisorAgent` classifies every task (`docs_only`, `small_bug_fix`, `new_feature`, `security_or_auth`, `high_risk_infra`) and constructs a minimal agent roster:
+- **Docs-only:** `Researcher -> Planner (minimal) -> Coder -> Reviewer` (no unnecessary test loops)
+- **Small bug fix:** `Researcher -> Planner -> Coder -> Tester -> (Repair if failing) -> Reviewer`
+- **New feature:** Full team including `SecurityAgent`
+- **Auth / Security / High-Risk Infra:** Mandatory pre-implementation `SecurityAgent.audit_plan`, strict plan approval when configured, and mandatory post-coding `SecurityAgent` + execution approval gate.
+
+All intermediate plans, research, diffs (`staged_files` + `deleted_files` in `task_artifacts`), test results, security audits, peer reviews, `AgentRun`, `ToolCall`, `TaskStep`, and `UsageRecord` documents persist in MongoDB so workflow resume after human approval (`IMPLEMENTATION` or `CREATING_BRANCH`) reconstructs exact state cleanly even after worker restarts.
+
+---
+
+## 4. Coding Runtime & LLM Gateway Architecture
+
+- **Primary Coding Runtime (`OpenHandsCoderRuntime`):** Uses `openhands-sdk` (`LLM`, `Agent`, `Conversation`, typed `Action` + `SandboxObservation` subclasses) with 6 sandbox-bridged tools (`SandboxListTool`, `SandboxReadTool`, `SandboxWriteTool`, `SandboxDeleteTool`, `SandboxSearchTool`, `SandboxCommandTool`). No OpenHands default host shell tool is exposed.
+- **Secondary Coding Runtime (`ModelGatewayCoderRuntime`):** Structured JSON edit/command loop directly over `ModelGateway`, configurable via `CODER_RUNTIME=model_gateway`.
+- **LLM Gateway (`integrations/llm/gateway.py`):** Handles provider dispatch (`groq`, `openai`, `gemini`, `anthropic`), `Retry-After` & exponential backoff on `429`/`502`/`503`/`504`/timeouts, fallback failover across configured providers, per-task token budgets, Pydantic schema validation, and USD cost accounting via `MODEL_PRICING_PER_1M`.
+
+---
+
+## 5. Database Schema (MongoDB Atlas)
+
+### Core 19 Platform Collections
+- `users`, `organizations`, `memberships` (unique tenant/user constraints)
+- `github_installations` (unique `(organization_id, installation_id)`, Fernet `enc:v1:` `access_token`)
+- `repositories` (unique `(organization_id, full_name)`)
+- `tasks`, `task_steps`, `task_events`, `task_artifacts`
+- `agent_runs`, `tool_calls`, `usage_records`
+- `approvals`, `pull_requests`, `audit_logs`
+- `workspace_policies`, `agent_configs`
+- `revoked_tokens` (TTL index on `expires_at`)
+- `webhook_deliveries` (unique `delivery_id` + 7-day TTL index on `received_at`)
+
+### Repository Health Audit Collections (8 Collections — Total: 27)
+- `repository_audits`, `repository_audit_files`, `audit_findings`, `audit_root_causes`
+- `audit_repair_plans`, `audit_repair_executions`, `audit_verification_results`, `audit_summaries`

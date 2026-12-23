@@ -10,7 +10,7 @@ class AegisError(Exception):
 
 
 class AuthError(AegisError):
-    """Raised when authentication fails (invalid/missing token)."""
+    """Raised when authentication fails (invalid/missing/revoked token)."""
 
 
 class AuthorizationError(AegisError):
@@ -26,7 +26,7 @@ class WorkflowTransitionError(AegisError):
 
 
 class ModelExecutionError(AegisError):
-    """Raised when the LLM gateway call fails."""
+    """Raised when the LLM gateway or coding runtime call fails."""
 
 
 class GitHubIntegrationError(AegisError):
@@ -35,3 +35,11 @@ class GitHubIntegrationError(AegisError):
 
 class SandboxError(AegisError):
     """Raised when sandbox execution fails."""
+
+
+class RateLimitExceededError(AegisError):
+    """Raised when API or endpoint rate limits are exceeded."""
+
+
+class ValidationError(AegisError):
+    """Raised when schema or tool argument validation fails."""

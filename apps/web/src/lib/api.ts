@@ -1,487 +1,1241 @@
-/**
- * Dynamic API Base URL resolution:
- * 1. User-customized URL in localStorage (if set)
- * 2. NEXT_PUBLIC_API_URL environment variable
- * 3. In browser on HTTPS: fallback to deployed cloud URL to avoid Mixed Content error
- * 4. Local development fallback: http://localhost:8000
- */
-export function getApiBaseUrl(): string {
-  if (typeof window !== "undefined") {
-    const custom = localStorage.getItem("aegis_api_url");
-    if (custom && custom.trim()) {
-      return custom.trim().replace(/\/+$/, "");
-    }
-  }
+import axios, { AxiosError } from "axios";
+import Cookies from "js-cookie";
 
-  const envUrl = process.env.NEXT_PUBLIC_API_URL;
-  if (envUrl && envUrl.trim()) {
-    return envUrl.trim().replace(/\/+$/, "");
-  }
+const TOKEN_KEY = "aegis_token";
+const ACTIVE_ORG_KEY = "aegis_active_org_id";
 
-  if (typeof window !== "undefined" && window.location.protocol === "https:") {
-    return "https://aegiscode-api.onrender.com";
-  }
-
-  if (process.env.NODE_ENV === "production") {
-    return "https://aegiscode-api.onrender.com";
-  }
-
-  return "http://localhost:8000";
-}
-
-export function setApiBaseUrl(url: string) {
-  if (typeof window !== "undefined") {
-    if (url && url.trim()) {
-      localStorage.setItem("aegis_api_url", url.trim().replace(/\/+$/, ""));
-    } else {
-      localStorage.removeItem("aegis_api_url");
-    }
-  }
-}
-
-// In-memory fast cache for instant page switches (0ms latency)
-const memoryCache = new Map<string, { data: any; timestamp: number }>();
-
-export function getCachedApiData<T>(endpoint: string, maxAgeMs = 120000): T | null {
-  const item = memoryCache.get(endpoint);
-  if (item && Date.now() - item.timestamp < maxAgeMs) {
-    return item.data as T;
-  }
-  if (typeof window !== "undefined") {
-    try {
-      const stored = sessionStorage.getItem(`aegis_cache_${endpoint}`);
-      if (stored) {
-        const parsed = JSON.parse(stored);
-        if (Date.now() - parsed.timestamp < maxAgeMs) {
-          memoryCache.set(endpoint, parsed);
-          return parsed.data as T;
-        }
+export function resolveApiBaseUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_API_URL?.trim().replace(/\/+$/, "");
+  if (configured) {
+    if (typeof window !== "undefined") {
+      const host = window.location.hostname;
+      if (host === "127.0.0.1" && configured.startsWith("http://localhost:")) {
+        return configured.replace("http://localhost:", "http://127.0.0.1:");
       }
-    } catch { }
+      if (host === "localhost" && configured.startsWith("http://127.0.0.1:")) {
+        return configured.replace("http://127.0.0.1:", "http://localhost:");
+      }
+    }
+    return configured;
   }
-  return null;
-}
-
-export function setCachedApiData(endpoint: string, data: any) {
-  const item = { data, timestamp: Date.now() };
-  memoryCache.set(endpoint, item);
   if (typeof window !== "undefined") {
-    try {
-      sessionStorage.setItem(`aegis_cache_${endpoint}`, JSON.stringify(item));
-    } catch { }
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return `http://${host}:8000`;
+    }
+    // Same-origin fallback when Next.js backend rewrites are enabled in production
+    return "";
   }
+  return process.env.NODE_ENV === "production" ? "" : "http://localhost:8000";
 }
 
-export function hasCachedApiData(endpoint: string, maxAgeMs = 120000): boolean {
-  return getCachedApiData(endpoint, maxAgeMs) !== null;
-}
-
-export interface UserProfile {
-  id?: string;
-  email: string;
-  username: string;
-  full_name?: string;
-  avatar_url?: string;
-  organization_id?: string;
-  organization_name?: string;
-  auth_provider?: string;
-}
+export const API_BASE_URL = resolveApiBaseUrl();
 
 export function getToken(): string | null {
   if (typeof window === "undefined") return null;
-  return localStorage.getItem("aegis_token");
+  const fromStorage = localStorage.getItem(TOKEN_KEY);
+  if (fromStorage) return fromStorage;
+  const fromCookie = Cookies.get(TOKEN_KEY);
+  return fromCookie || null;
 }
 
-export function setToken(token: string) {
-  if (typeof window !== "undefined") {
-    localStorage.setItem("aegis_token", token);
-  }
+export function setToken(token: string): void {
+  if (typeof window === "undefined") return;
+  localStorage.setItem(TOKEN_KEY, token);
+  Cookies.set(TOKEN_KEY, token, {
+    expires: 1,
+    sameSite: "lax",
+    secure: window.location.protocol === "https:",
+  });
 }
 
-export function getCachedUser(): UserProfile | null {
+export function clearToken(): void {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem(TOKEN_KEY);
+  localStorage.removeItem(ACTIVE_ORG_KEY);
+  Cookies.remove(TOKEN_KEY);
+}
+
+export function getActiveOrganizationId(): string | null {
   if (typeof window === "undefined") return null;
-  const raw = localStorage.getItem("aegis_user");
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return null;
+  const val = localStorage.getItem(ACTIVE_ORG_KEY);
+  return val && val.trim() ? val.trim() : null;
+}
+
+export function setActiveOrganizationId(orgId: string | null): void {
+  if (typeof window === "undefined") return;
+  if (orgId && orgId.trim()) {
+    localStorage.setItem(ACTIVE_ORG_KEY, orgId.trim());
+  } else {
+    localStorage.removeItem(ACTIVE_ORG_KEY);
   }
 }
 
-export function setCachedUser(user: UserProfile) {
-  if (typeof window !== "undefined") {
-    localStorage.setItem("aegis_user", JSON.stringify(user));
-  }
+export function clearActiveOrganizationId(): void {
+  if (typeof window === "undefined") return;
+  localStorage.removeItem(ACTIVE_ORG_KEY);
 }
 
-export function clearToken() {
-  if (typeof window !== "undefined") {
-    localStorage.removeItem("aegis_token");
-    localStorage.removeItem("aegis_user");
-  }
-}
-
-export interface RequestOptions extends RequestInit {
-  timeoutMs?: number;
-  retries?: number;
-}
-
-async function request<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
-  const token = getToken();
-  const apiBase = getApiBaseUrl();
-  const headers: Record<string, string> = {
+export const apiClient = axios.create({
+  baseURL: API_BASE_URL,
+  timeout: 45000,
+  headers: {
     "Content-Type": "application/json",
-    ...(options.headers as Record<string, string> || {}),
-  };
+  },
+});
 
+apiClient.interceptors.request.use((config) => {
+  const token = getToken();
   if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
+    config.headers.Authorization = `Bearer ${token}`;
   }
+  const reqUrl = config.url || "";
+  const isUnscopedAuth =
+    reqUrl.includes("/api/auth/login") ||
+    reqUrl.includes("/api/auth/register") ||
+    reqUrl.includes("/api/auth/google") ||
+    reqUrl.includes("/api/auth/config");
+  const activeOrgId = getActiveOrganizationId();
+  if (activeOrgId && !isUnscopedAuth) {
+    config.headers["X-Organization-Id"] = activeOrgId;
+  }
+  return config;
+});
 
-  const method = (options.method || "GET").toUpperCase();
-  const isAuthEndpoint = endpoint.startsWith("/api/auth/");
-  const isSyncOrExecute = endpoint.includes("/sync") || endpoint.includes("/execute");
+apiClient.interceptors.response.use(
+  (response) => response,
+  async (
+    error: AxiosError<{ detail?: string }> & {
+      config?: { _retried?: boolean; _orgRetried?: boolean; method?: string; url?: string; headers?: Record<string, unknown> };
+    }
+  ) => {
+    const cfg = error.config;
+    const isTransientGet =
+      cfg &&
+      !cfg._retried &&
+      (cfg.method || "get").toLowerCase() === "get" &&
+      (!error.response || error.code === "ERR_NETWORK" || error.code === "ECONNABORTED");
 
-  // Cloud/Render-aware timeout:
-  // Render free tier spins down on inactivity and requires ~30-50s to wake up.
-  // Auth endpoints and heavy actions get 75s; standard requests get 45s.
-  const effectiveTimeoutMs =
-    options.timeoutMs ??
-    (isAuthEndpoint ? 75000 : isSyncOrExecute ? 60000 : 45000);
+    if (isTransientGet && cfg) {
+      cfg._retried = true;
+      await new Promise((r) => setTimeout(r, 700));
+      return apiClient.request(cfg);
+    }
 
-  const maxRetries = options.retries ?? (isAuthEndpoint ? 1 : 0);
-
-  let lastError: any = null;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    let timeoutSignal: AbortSignal | undefined;
-    let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
-    let abortController: AbortController | undefined;
-
-    if (!options.signal) {
-      if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
-        try {
-          timeoutSignal = AbortSignal.timeout(effectiveTimeoutMs);
-        } catch { }
-      }
-      if (!timeoutSignal && typeof AbortController !== "undefined") {
-        abortController = new AbortController();
-        timeoutSignal = abortController.signal;
-        fallbackTimer = setTimeout(() => {
-          abortController?.abort(new DOMException("Request timed out", "TimeoutError"));
-        }, effectiveTimeoutMs);
+    const detail = error.response?.data?.detail;
+    if (
+      error.response?.status === 403 &&
+      typeof window !== "undefined" &&
+      getActiveOrganizationId() &&
+      typeof detail === "string" &&
+      detail.toLowerCase().includes("do not belong")
+    ) {
+      clearActiveOrganizationId();
+      if (cfg && !cfg._orgRetried && (cfg.method || "get").toLowerCase() === "get") {
+        cfg._orgRetried = true;
+        if (cfg.headers) {
+          delete cfg.headers["X-Organization-Id"];
+        }
+        return apiClient.request(cfg);
       }
     }
 
-    try {
-      const res = await fetch(`${apiBase}${endpoint}`, {
-        ...options,
-        signal: options.signal || timeoutSignal,
-        headers,
-      });
+    const reqUrl = cfg?.url || "";
+    const isAuthAttempt =
+      reqUrl.includes("/api/auth/login") ||
+      reqUrl.includes("/api/auth/register") ||
+      reqUrl.includes("/api/auth/google") ||
+      reqUrl.includes("/api/github/");
 
-      if (fallbackTimer) clearTimeout(fallbackTimer);
-
-      if (!res.ok) {
-        // If server is returning 502/503 during cold container boot and we have retries left, wait and retry
-        if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxRetries) {
-          await new Promise((r) => setTimeout(r, 2000));
-          continue;
-        }
-
-        let errMsg = `Request failed: ${res.status} ${res.statusText}`;
-        try {
-          const errJson = await res.json();
-          errMsg = errJson.message || errJson.detail || errMsg;
-        } catch (_) { }
-
-        if (res.status === 401) {
-          clearToken();
-          if (typeof window !== "undefined" && !window.location.pathname.startsWith("/login")) {
-            window.location.href = "/login?expired=1";
-          }
-        }
-
-        throw new Error(errMsg);
+    if (error.response?.status === 401 && !isAuthAttempt && typeof window !== "undefined") {
+      clearToken();
+      const path = window.location.pathname;
+      if (path !== "/" && path !== "/login" && path !== "/signup") {
+        window.location.href = `/login?redirect=${encodeURIComponent(path)}`;
       }
-
-      const data = (await res.json()) as T;
-      // Cache successful GET queries for instant client navigation
-      if (method === "GET") {
-        setCachedApiData(endpoint, data);
-      }
-      return data;
-    } catch (err: any) {
-      if (fallbackTimer) clearTimeout(fallbackTimer);
-      lastError = err;
-
-      const isNetworkError =
-        err?.name === "TypeError" ||
-        err?.message?.toLowerCase().includes("failed to fetch") ||
-        err?.message?.toLowerCase().includes("networkerror") ||
-        err?.message?.toLowerCase().includes("network error") ||
-        err?.message?.toLowerCase().includes("load failed");
-
-      // Auto-retry once on network error if server is waking up
-      if (isNetworkError && attempt < maxRetries) {
-        await new Promise((r) => setTimeout(r, 2000));
-        continue;
-      }
-
-      // If it's a GET query, check cache first
-      if (method === "GET") {
-        const cached = getCachedApiData<T>(endpoint);
-        if (cached !== null) {
-          return cached;
-        }
-
-        // Safe fallback for query endpoints so UI never freezes or displays infinite skeletons
-        if (
-          endpoint.includes("/approvals") ||
-          endpoint.includes("/tasks") ||
-          endpoint.includes("/repositories") ||
-          endpoint.includes("/pull-requests") ||
-          endpoint.includes("/agents") ||
-          endpoint.includes("/cards") ||
-          endpoint.includes("/activity") ||
-          endpoint.includes("/history") ||
-          endpoint.includes("/workspaces")
-        ) {
-          return [] as unknown as T;
-        }
-        if (endpoint.includes("/metrics")) {
-          return {
-            total_tasks: 0,
-            completed_tasks: 0,
-            failed_tasks: 0,
-            active_tasks: 0,
-            success_rate: 0,
-            average_duration_seconds: 0,
-            average_repair_loops: 1.0,
-            bounded_retry_limit: 3,
-            tokens_consumed: 12450,
-            estimated_cost_usd: 0.04,
-            user_billed_usd: 0.0,
-            billing_tier: "Free Community Tier",
-            data_available: false,
-          } as unknown as T;
-        }
-        if (endpoint.includes("/me")) {
-          const cachedUser = getCachedUser();
-          return cachedUser as unknown as T;
-        }
-        if (endpoint.includes("/status")) {
-          return { app_configured: false, connected: false, installations: [], repository_count: 0 } as unknown as T;
-        }
-      }
-
-      // Translate cryptic browser signals into user-friendly error messages
-      const isTimeout =
-        err?.name === "TimeoutError" ||
-        err?.name === "AbortError" ||
-        err?.message?.toLowerCase().includes("timed out") ||
-        err?.message?.toLowerCase().includes("signal timed out") ||
-        err?.message?.toLowerCase().includes("abort");
-
-      let formattedMessage = err?.message || "An unexpected error occurred.";
-      if (isTimeout) {
-        formattedMessage =
-          "The backend server is taking longer than usual to respond. It may be waking up from sleep (cold start). Please try again in a moment.";
-      } else if (isNetworkError) {
-        formattedMessage =
-          "Cannot reach the backend server. The service may be starting up. Please check your connection or try again shortly.";
-      }
-
-      console.warn(`[AegisCode API] Request error at ${apiBase}${endpoint}:`, formattedMessage);
-      throw new Error(formattedMessage);
     }
-  }
 
-  throw lastError || new Error("Request failed after retry attempts.");
+    if (detail) {
+      error.message = detail;
+    } else if (!error.response) {
+      const target = API_BASE_URL || "(same-origin /api)";
+      error.message = `Cannot reach AegisCode API at ${target}. Ensure the FastAPI server is running or verify NEXT_PUBLIC_API_URL & CORS settings.`;
+    }
+    return Promise.reject(error);
+  }
+);
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  username: string;
+  full_name?: string | null;
+  avatar_url?: string | null;
+  github_username?: string | null;
+  organization_id: string;
+  organization_name?: string;
+  role: string;
+  is_active: boolean;
+  created_at?: string | null;
+}
+
+export interface OrganizationItem {
+  id: string;
+  name: string;
+  slug: string;
+  owner_id: string;
+  role?: string;
+  created_at?: string | null;
+}
+
+export interface RepositoryItem {
+  id: string;
+  organization_id: string;
+  github_repo_id?: number | null;
+  github_installation_id?: number | null;
+  full_name: string;
+  name: string;
+  owner_login?: string | null;
+  default_branch: string;
+  private: boolean;
+  description?: string | null;
+  language?: string | null;
+  indexing_status: string;
+  last_indexed_commit?: string | null;
+  updated_at?: string;
+}
+
+export interface BranchItem {
+  name: string;
+  protected: boolean;
+  sha?: string | null;
+}
+
+export interface PlanStep {
+  step_number: number;
+  title: string;
+  description: string;
+  assigned_agent: string;
+  target_files: string[];
+  status: string;
+}
+
+export interface TaskPlan {
+  goal: string;
+  summary: string;
+  steps: PlanStep[];
+  impacted_files: string[];
+  acceptance_criteria: string[];
+  required_tests: string[];
+  compatibility_risks: string[];
+  estimated_complexity: string;
+  task_classification: string;
+  selected_agents: string[];
+  requires_plan_approval: boolean;
+  requires_code_changes?: boolean;
+  no_change_reason?: string | null;
+  created_at?: string;
+}
+
+export interface ResearchResult {
+  summary: string;
+  suspected_root_cause: string;
+  languages: string[];
+  frameworks: string[];
+  dependencies: string[];
+  discovered_test_commands: string[];
+  relevant_files: string[];
+  related_tests: string[];
+  code_paths: string[];
+  risks: string[];
+  prompt_injection_warnings: string[];
+  confidence: number;
+}
+
+export interface FileDiff {
+  file_path: string;
+  status: "modified" | "added" | "deleted" | string;
+  additions: number;
+  deletions: number;
+  patch: string;
+}
+
+export interface DiffSummary {
+  files_changed: number;
+  total_additions: number;
+  total_deletions: number;
+  files: FileDiff[];
+}
+
+export interface TestCaseResult {
+  name: string;
+  status: string;
+  duration_seconds: number;
+  failure_message?: string | null;
+}
+
+export interface AuditCheckRecord {
+  check_id: string;
+  category: string;
+  ecosystem: string;
+  command?: string | null;
+  status: "PASSED" | "FAILED" | "BLOCKED" | "NOT_TESTED" | string;
+  exit_code?: number | null;
+  duration_seconds: number;
+  passed_count: number;
+  failed_count: number;
+  skipped_count: number;
+  summary: string;
+  reason?: string | null;
+  stdout_excerpt?: string;
+  stderr_excerpt?: string;
+}
+
+export interface EcosystemInventory {
+  ecosystem: string;
+  files_count: number;
+  inspected_files_count: number;
+  manifests: string[];
+  lockfiles: string[];
+  test_files: string[];
+  discovered_test_commands: string[];
+  discovered_lint_commands: string[];
+  discovered_typecheck_commands: string[];
+  discovered_build_commands: string[];
+  checks_executed: string[];
+  checks_passed: string[];
+  checks_failed: string[];
+  checks_blocked: string[];
+  checks_not_tested: string[];
+}
+
+export interface AuditInventorySummary {
+  total_tracked_files: number;
+  source_files_discovered: number;
+  config_files_discovered: number;
+  test_files_discovered: number;
+  inspectable_files_count: number;
+  files_actually_inspected: number;
+  files_excluded: number;
+  files_unreadable: number;
+  exclusion_reasons: Record<string, number>;
+  content_analysis_coverage_pct: number;
+  tracked_file_coverage_pct: number;
+  languages: string[];
+  frameworks: string[];
+  runtimes: string[];
+  dependency_managers: string[];
+  test_frameworks: string[];
+  build_commands: string[];
+  lint_commands: string[];
+  typecheck_commands: string[];
+  test_commands: string[];
+  ci_commands: string[];
+  database_technologies: string[];
+  external_integrations: string[];
+  ecosystems: Record<string, EcosystemInventory>;
+  category_counts: Record<string, number>;
+  bounded_context_truncated: boolean;
+  inspection_notes: string[];
+}
+
+export interface RepositoryAuditFileItem {
+  id: string;
+  file_path: string;
+  category: string;
+  ecosystem: string;
+  size_bytes: number;
+  line_count?: number | null;
+  inspection_status: "inspected" | "static_only" | "excluded" | "unreadable" | string;
+  exclusion_reason?: string | null;
+  unreadable_reason?: string | null;
+  priority_score: number;
+  imports: string[];
+  imported_by_count: number;
+  contains_sensitive_warning: boolean;
+}
+
+export interface AuditFindingItem {
+  id: string;
+  finding_id: string;
+  root_cause_id?: string | null;
+  severity: "Critical" | "High" | "Medium" | "Low" | "Informational" | string;
+  nature: "confirmed_defect" | "potential_risk" | "code_quality_recommendation" | "unverified_suspicion" | string;
+  category: string;
+  title: string;
+  affected_file: string;
+  line_or_symbol?: string | null;
+  observed_behavior: string;
+  expected_behavior: string;
+  reproduction_evidence: string;
+  root_cause: string;
+  related_dependencies_or_call_sites: string[];
+  user_impact: string;
+  confidence_level: number;
+  recommended_fix: string;
+  tests_needed: string[];
+  status: string;
+  source: string;
+}
+
+export interface RootCauseGroup {
+  id: string;
+  root_cause_id: string;
+  title: string;
+  severity: string;
+  root_cause_explanation: string;
+  primary_file: string;
+  primary_symbol_or_line?: string | null;
+  affected_files: string[];
+  call_sites: string[];
+  finding_ids: string[];
+  symptom_count: number;
+  recommended_fix: string;
+  regression_tests_needed: string[];
+  requires_human_approval: boolean;
+  priority_rank: number;
+  status: string;
+}
+
+export interface RepairPlanItem {
+  id: string;
+  audit_id: string;
+  task_id: string;
+  goal: string;
+  summary: string;
+  prioritized_root_cause_ids: string[];
+  steps: PlanStep[];
+  impacted_files: string[];
+  regression_tests: string[];
+  requires_human_approval: boolean;
+  approval_reasons: string[];
+  requires_code_changes: boolean;
+  no_change_reason?: string | null;
+  status: string;
+}
+
+export interface RepairExecutionItem {
+  id: string;
+  attempt_number: number;
+  agent: string;
+  runtime_used: string;
+  provider_used: string;
+  model_used: string;
+  modified_files: string[];
+  diff_summary?: DiffSummary | null;
+  commands_executed: string[];
+  pre_repair_failure_evidence: string;
+  post_repair_output: string;
+  status: string;
+  summary: string;
+  error?: string | null;
+  executed_at: string;
+}
+
+export interface VerificationResultItem {
+  id: string;
+  phase: "baseline_audit" | "targeted_repair" | "final_regression" | string;
+  overall_status: "PASSED" | "FAILED" | "BLOCKED" | "NOT_TESTED" | string;
+  passed: boolean;
+  total_tests: number;
+  passed_tests: number;
+  failed_tests: number;
+  skipped_tests: number;
+  lint_passed?: boolean | null;
+  typecheck_passed?: boolean | null;
+  checks: AuditCheckRecord[];
+  language_results: Record<string, unknown>;
+  commands_run: string[];
+  raw_output: string;
+  remaining_failures: string[];
+  created_at: string;
+}
+
+export interface AuditSummaryItem {
+  id: string;
+  audit_id: string;
+  task_id: string;
+  repository_full_name: string;
+  branch: string;
+  base_commit?: string | null;
+  audit_mode: "audit_only" | "audit_and_fix" | string;
+  scope: string;
+  headline: string;
+  clean_within_scope: boolean;
+  scope_and_limitations: string[];
+  total_findings: number;
+  confirmed_defects_count: number;
+  findings_by_severity: Record<string, number>;
+  root_causes_count: number;
+  inventory_summary?: AuditInventorySummary | null;
+  checks_executed_count: number;
+  checks_passed_count: number;
+  checks_failed_count: number;
+  checks_blocked_count: number;
+  checks_not_tested_count: number;
+  security_findings_count: number;
+  dependency_findings_count: number;
+  configuration_findings_count: number;
+  repairs_attempted: number;
+  repairs_succeeded: number;
+  remaining_failures_count: number;
+  pull_request_url?: string | null;
+  commit_sha?: string | null;
+  markdown_report: string;
+}
+
+export interface RepositoryAuditItem {
+  id: string;
+  organization_id: string;
+  task_id: string;
+  repository_id: string;
+  repository_full_name: string;
+  branch: string;
+  base_commit?: string | null;
+  audit_mode: "audit_only" | "audit_and_fix" | string;
+  scope: string;
+  status: string;
+  inventory?: AuditInventorySummary | null;
+  checks: AuditCheckRecord[];
+  selected_agents: string[];
+  final_diff?: DiffSummary | null;
+  pull_request_url?: string | null;
+  pull_request_number?: number | null;
+  commit_sha?: string | null;
+  error_message?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuditDetailResponse {
+  audit: RepositoryAuditItem;
+  summary: AuditSummaryItem | null;
+  root_causes: RootCauseGroup[];
+  findings: AuditFindingItem[];
+  total_findings: number;
+  repair_plan: RepairPlanItem | null;
+  repair_executions: RepairExecutionItem[];
+  verifications: VerificationResultItem[];
+  approvals: ApprovalItem[];
+  task: TaskItem | null;
+}
+
+export interface TestingResult {
+  passed: boolean;
+  overall_status?: string;
+  total_tests: number;
+  passed_tests: number;
+  failed_tests: number;
+  skipped_tests: number;
+  commands_run: string[];
+  lint_passed?: boolean | null;
+  typecheck_passed?: boolean | null;
+  tests_added: string[];
+  test_cases: TestCaseResult[];
+  checks?: AuditCheckRecord[];
+  language_results?: Record<string, unknown>;
+  raw_output: string;
+  repair_needed: boolean;
+  repair_analysis?: string | null;
+}
+
+export interface SecurityFinding {
+  severity: string;
+  category: string;
+  description: string;
+  location?: string | null;
+  remediation?: string | null;
+}
+
+export interface SecurityResult {
+  passed: boolean;
+  risk_level: string;
+  findings: SecurityFinding[];
+  summary: string;
+  secrets_detected: boolean;
+  prompt_injection_detected: boolean;
+  blocked: boolean;
+}
+
+export interface ReviewFinding {
+  severity: string;
+  category: string;
+  comment: string;
+  file_path?: string | null;
+  line?: number | null;
+}
+
+export interface ReviewResult {
+  status: string;
+  summary: string;
+  findings: ReviewFinding[];
+  acceptance_criteria_met: boolean;
+  unrelated_changes_detected: boolean;
+}
+
+export interface TaskItem {
+  id: string;
+  organization_id: string;
+  repository_id: string;
+  repository_full_name?: string | null;
+  title: string;
+  description: string;
+  status: string;
+  branch?: string | null;
+  target_branch: string;
+  working_branch?: string | null;
+  base_commit?: string | null;
+  commit_sha?: string | null;
+  acceptance_criteria: string[];
+  constraints: string[];
+  execution_policy: string;
+  task_type?: "engineering_task" | "full_repository_health_audit" | string;
+  audit_mode?: "audit_only" | "audit_and_fix" | string | null;
+  audit_id?: string | null;
+  audit_scope?: string | null;
+  task_classification?: string | null;
+  selected_agents: string[];
+  plan?: TaskPlan | null;
+  research?: ResearchResult | null;
+  diff?: DiffSummary | null;
+  test_results?: TestingResult | null;
+  security_results?: SecurityResult | null;
+  review_results?: ReviewResult | null;
+  pull_request_url?: string | null;
+  pull_request_number?: number | null;
+  pr_status?: string | null;
+  merged_at?: string | null;
+  error_message?: string | null;
+  failure_reason?: string | null;
+  retry_count: number;
+  recovery_count?: number;
+  effective_agent_configs?: Record<string, Record<string, unknown>>;
+  tokens_consumed: number;
+  estimated_cost_usd: number;
+  user_id?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskEventItem {
+  id: string;
+  task_id: string;
+  run_id: string;
+  type: string;
+  actor: string;
+  status: string;
+  metadata: Record<string, unknown>;
+  timestamp: string;
+}
+
+export interface AgentRunItem {
+  id: string;
+  task_id: string;
+  agent: string;
+  status: string;
+  provider: string;
+  model_name: string;
+  runtime: string;
+  input_tokens: number;
+  output_tokens: number;
+  cost_usd: number;
+  duration_seconds: number;
+  summary?: string | null;
+  error?: string | null;
+  created_at: string;
+}
+
+export interface ToolCallItem {
+  id: string;
+  task_id: string;
+  run_id: string;
+  agent: string;
+  tool_name: string;
+  arguments: Record<string, unknown>;
+  result?: Record<string, unknown> | null;
+  error?: string | null;
+  duration_seconds: number;
+  risk_level: string;
+  created_at: string;
+}
+
+export interface TaskStepItem {
+  id: string;
+  task_id: string;
+  step_number: number;
+  name: string;
+  agent: string;
+  status: string;
+  started_at?: string | null;
+  completed_at?: string | null;
+  duration_seconds?: number | null;
+}
+
+export interface ApprovalItem {
+  id: string;
+  task_id: string;
+  organization_id: string;
+  approval_type: "plan_approval" | "execution_approval" | string;
+  requested_by_agent: string;
+  action: string;
+  status: "pending" | "approved" | "rejected" | string;
+  risk_level: string;
+  reason: string;
+  details: Record<string, unknown>;
+  diff?: string | null;
+  decision?: string | null;
+  decision_note?: string | null;
+  decided_at?: string | null;
+  created_at: string;
+}
+
+export interface PullRequestItem {
+  id: string;
+  task_id: string;
+  repository_id: string;
+  repository_full_name?: string | null;
+  pr_number?: number | null;
+  github_pr_number?: number | null;
+  html_url?: string | null;
+  github_pr_url?: string | null;
+  title: string;
+  body: string;
+  head_branch: string;
+  base_branch: string;
+  commit_sha?: string | null;
+  state: string;
+  status: string;
+  files_changed: string[];
+  diff_summary?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GitHubInstallationItem {
+  id: string;
+  organization_id: string;
+  installation_id: number;
+  account_login: string;
+  account_type: string;
+  auth_type: "app" | "pat" | string;
+  permissions: Record<string, unknown>;
+  created_at?: string | null;
+}
+
+export interface WorkspacePolicy {
+  organization_id?: string;
+  require_plan_approval_for_high_risk: boolean;
+  require_approval_for_commits: boolean;
+  require_approval_for_pull_requests: boolean;
+  require_approval_for_commands: boolean;
+  require_approval_for_auth_or_security: boolean;
+  require_approval_for_schema_or_infra: boolean;
+  max_repair_attempts: number;
+  max_tokens_per_task: number;
+  enforce_sandbox_isolation: boolean;
+  allow_sandbox_network: boolean;
+}
+
+export interface AgentConfigWithTelemetry {
+  role: string;
+  description: string;
+  enabled: boolean;
+  mandatory?: boolean;
+  model_provider: string;
+  model_name: string;
+  temperature: number;
+  max_tokens: number;
+  timeout_seconds: number;
+  allowed_tools: string[];
+  telemetry: {
+    total_runs: number;
+    completed_runs: number;
+    failed_runs: number;
+    running_now: number;
+    total_tokens: number;
+    total_cost_usd: number;
+    avg_duration_seconds: number;
+    last_run_at?: string | null;
+  };
+}
+
+export interface AgentsOverviewResponse {
+  coder_runtime: string;
+  sandbox_provider: string;
+  model_health: {
+    primary_provider: string;
+    primary_model: string;
+    primary_configured: boolean;
+    fallback_provider?: string | null;
+    fallback_model?: string | null;
+    fallback_configured: boolean;
+    max_tokens_per_task: number;
+  };
+  supported_providers?: string[];
+  permitted_models?: Record<string, string[]>;
+  mandatory_roles?: string[];
+  agents: AgentConfigWithTelemetry[];
+  recent_runs: AgentRunItem[];
+}
+
+export interface UsageSummaryResponse {
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  max_tokens_per_task: number;
+  by_agent: Record<string, { tokens: number; cost_usd: number; calls: number }>;
+  by_model: Record<string, { tokens: number; cost_usd: number; calls: number }>;
+  records: Array<{
+    id: string;
+    task_id: string;
+    agent: string;
+    provider: string;
+    model_name: string;
+    input_tokens: number;
+    output_tokens: number;
+    total_tokens: number;
+    cost_usd: number;
+    created_at: string;
+  }>;
+}
+
+export interface MetricsResponse {
+  organization_id: string;
+  total_tasks: number;
+  active_tasks: number;
+  completed_tasks: number;
+  failed_tasks: number;
+  blocked_tasks: number;
+  pending_approvals: number;
+  connected_repos: number;
+  total_prs: number;
+  open_prs: number;
+  merged_prs: number;
+  tokens_consumed: number;
+  estimated_cost_usd: number;
+  success_rate: number;
+  timestamp: string;
+}
+
+export interface ReadinessResponse {
+  status: string;
+  database: { connected: boolean; error?: string | null };
+  llm: {
+    primary_provider: string;
+    primary_model: string;
+    primary_configured: boolean;
+    fallback_provider?: string | null;
+    fallback_configured: boolean;
+  };
+  coder_runtime: string;
+  sandbox: { provider: string; ready: boolean; error?: string | null };
+  github_app_configured: boolean;
+  timestamp: string;
 }
 
 export const api = {
   auth: {
-    login: async (username_or_email: string, password: string) => {
-      const res = await request<{ access_token: string; username: string; email: string; full_name?: string; avatar_url?: string; organization_name?: string }>("/api/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ username_or_email, password }),
-        timeoutMs: 75000,
-        retries: 1,
-      });
-      setToken(res.access_token);
-      setCachedUser({
-        email: res.email,
-        username: res.username,
-        full_name: res.full_name,
-        avatar_url: res.avatar_url,
-        organization_name: res.organization_name,
-      });
-      return res;
+    register: async (payload: {
+      email: string;
+      password: string;
+      username?: string;
+      full_name?: string;
+    }): Promise<{ access_token: string; user: UserProfile }> => {
+      const { data } = await apiClient.post("/api/auth/register", payload);
+      setActiveOrganizationId(data?.user?.organization_id ?? null);
+      return data;
     },
-    register: async (email: string, username: string, password: string, full_name: string = "") => {
-      const res = await request<{ access_token: string; username: string; email: string; full_name?: string; avatar_url?: string; organization_name?: string }>("/api/auth/register", {
-        method: "POST",
-        body: JSON.stringify({ email, username, password, full_name }),
-        timeoutMs: 75000,
-        retries: 1,
-      });
-      setToken(res.access_token);
-      setCachedUser({
-        email: res.email,
-        username: res.username,
-        full_name: res.full_name,
-        avatar_url: res.avatar_url,
-        organization_name: res.organization_name,
-      });
-      return res;
+    login: async (payload: {
+      email: string;
+      password: string;
+    }): Promise<{ access_token: string; user: UserProfile }> => {
+      const { data } = await apiClient.post("/api/auth/login", payload);
+      setActiveOrganizationId(data?.user?.organization_id ?? null);
+      return data;
     },
-    google: async (data: { credential: string; client_id?: string; email?: string; name?: string; picture?: string }) => {
-      const res = await request<{ access_token: string; username: string; email: string; full_name?: string; avatar_url?: string; organization_name?: string }>("/api/auth/google", {
-        method: "POST",
-        body: JSON.stringify(data),
-        timeoutMs: 75000,
-        retries: 1,
-      });
-      setToken(res.access_token);
-      // Prefer the picture provided by the caller (freshest from Google OAuth) over stored avatar
-      const avatar = data.picture || res.avatar_url || "";
-      setCachedUser({
-        email: res.email,
-        username: res.username,
-        full_name: res.full_name,
-        avatar_url: avatar,
-        organization_name: res.organization_name,
-        auth_provider: "google",
-      });
-      return res;
+    googleLogin: async (payload: {
+      credential?: string;
+      access_token?: string;
+    }): Promise<{ access_token: string; user: UserProfile }> => {
+      const { data } = await apiClient.post("/api/auth/google", payload);
+      setActiveOrganizationId(data?.user?.organization_id ?? null);
+      return data;
     },
-    me: async () => {
-      const user = await request<UserProfile>("/api/auth/me");
-      if (user) {
-        setCachedUser(user);
+    logout: async (): Promise<void> => {
+      try {
+        await apiClient.post("/api/auth/logout");
+      } catch {
+        // Always clear client token even if backend token already expired
+      } finally {
+        clearToken();
       }
-      return user;
+    },
+    me: async (): Promise<UserProfile> => {
+      const { data } = await apiClient.get("/api/auth/me");
+      return data;
+    },
+    config: async (): Promise<{
+      google_enabled: boolean;
+      google_client_id: string | null;
+      google_client_valid: boolean;
+      google_error: string | null;
+    }> => {
+      const { data } = await apiClient.get("/api/auth/config");
+      return data;
     },
   },
-  tasks: {
-    list: (status?: string) => {
-      const q = status ? `?status=${status}` : "";
-      return request<any[]>(`/api/tasks${q}`);
+
+  organizations: {
+    list: async (): Promise<OrganizationItem[]> => {
+      const { data } = await apiClient.get("/api/organizations");
+      return data;
     },
-    get: (id: string) => request<any>(`/api/tasks/${id}`),
-    create: (data: { repository_id: string; title: string; description: string; constraints?: string[]; execution_policy?: string }) =>
-      request<any>("/api/tasks", {
-        method: "POST",
-        body: JSON.stringify(data),
-      }),
-    execute: (id: string) =>
-      request<any>(`/api/tasks/${id}/execute`, { method: "POST" }),
-    cancel: (id: string) =>
-      request<any>(`/api/tasks/${id}/cancel`, { method: "POST" }),
-    resume: (id: string) =>
-      request<any>(`/api/tasks/${id}/resume`, { method: "POST" }),
-    getEvents: (id: string) => request<any[]>(`/api/tasks/${id}/events`),
-    getDiff: (id: string) => request<any>(`/api/tasks/${id}/diff`),
-    syncPr: (id: string) => request<any>(`/api/tasks/${id}/sync-pr`, { method: "POST" }),
-  },
-  approvals: {
-    list: (status?: string) => {
-      const q = status && status !== "all" ? `?status=${status}` : "";
-      return request<any[]>(`/api/approvals${q}`);
+    me: async (): Promise<OrganizationItem> => {
+      const { data } = await apiClient.get("/api/organizations/me");
+      return data;
     },
-    approve: (taskId: string, notes: string = "") =>
-      request<any>(`/api/tasks/${taskId}/approve`, {
-        method: "POST",
-        body: JSON.stringify({ decision: "approve", reviewer_notes: notes }),
-      }),
-    reject: (taskId: string, notes: string = "") =>
-      request<any>(`/api/tasks/${taskId}/reject`, {
-        method: "POST",
-        body: JSON.stringify({ decision: "reject", reviewer_notes: notes }),
-      }),
-    approveById: (approvalId: string, notes: string = "") =>
-      request<any>(`/api/approvals/${approvalId}/approve`, {
-        method: "POST",
-        body: JSON.stringify({ decision: "approve", reviewer_notes: notes }),
-      }),
-    rejectById: (approvalId: string, notes: string = "") =>
-      request<any>(`/api/approvals/${approvalId}/reject`, {
-        method: "POST",
-        body: JSON.stringify({ decision: "reject", reviewer_notes: notes }),
-      }),
-    simulate: () =>
-      request<any>("/api/approvals/simulate", {
-        method: "POST",
-      }),
+    create: async (payload: { name: string }): Promise<OrganizationItem> => {
+      const { data } = await apiClient.post("/api/organizations", payload);
+      return data;
+    },
   },
-  github: {
-    listRepositories: () => request<any[]>("/api/github/repositories"),
-    status: () => request<any>("/api/github/status"),
-    // Returns the GitHub App install URL with a signed state token
-    connectUrl: () => request<{ install_url: string; state: string; app_slug: string }>("/api/github/connect-url"),
-    // Registers a GitHub App installation after GitHub redirects back to the frontend
-    registerInstallation: (installation_id: number, state?: string) =>
-      request<{ status: string; installation_id: number; account_login: string; repositories_synced: number }>(
-        "/api/github/installations/register",
-        { method: "POST", body: JSON.stringify({ installation_id, state }) }
-      ),
-    // Connect via Personal Access Token (PAT)
-    connectPat: (token: string) =>
-      request<{ status: string; installation_id: number; account_login: string; auth_type: string; repositories_synced: number }>(
-        "/api/github/connect-pat",
-        { method: "POST", body: JSON.stringify({ token }) }
-      ),
-    // Link an already-installed GitHub App installation by username or installation ID
-    linkExisting: (identifier: string) =>
-      request<{ status: string; installation_id: number; account_login: string; auth_type: string; repositories_synced: number }>(
-        "/api/github/link-existing",
-        { method: "POST", body: JSON.stringify({ identifier }) }
-      ),
-    disconnectInstallation: (installation_id: number) =>
-      request<any>(`/api/github/installations/${installation_id}`, {
-        method: "DELETE",
-      }),
-    disconnectAll: () =>
-      request<any>("/api/github/disconnect", {
-        method: "DELETE",
-      }),
-    sync: () => request<any>("/api/github/sync", { method: "POST" }),
+
+  system: {
+    health: async () => {
+      const { data } = await apiClient.get("/health");
+      return data;
+    },
+    ready: async (): Promise<ReadinessResponse> => {
+      const resp = await apiClient.get("/ready", {
+        validateStatus: (s) => s === 200 || s === 503,
+      });
+      return resp.data;
+    },
   },
-  repositories: {
-    list: () => request<any[]>("/api/repositories"),
-    get: (id: string) => request<any>(`/api/repositories/${id}`),
-    sync: () => request<any[]>("/api/repositories/sync", { method: "POST" }),
-  },
-  pullRequests: {
-    list: () => request<any[]>("/api/pull-requests"),
-    get: (id: string) => request<any>(`/api/pull-requests/${id}`),
-  },
-  activity: {
-    list: () => request<any[]>("/api/audit-logs"),
-  },
-  agents: {
-    list: () => request<any[]>("/api/agents"),
-  },
+
   metrics: {
-    get: () => request<any>("/api/metrics"),
-  },
-  a2a: {
-    getCards: () => request<any[]>("/api/a2a/cards"),
-  },
-  history: {
-    // Task-level history: COMPLETED, FAILED, CANCELLED, BLOCKED tasks
-    list: (statusFilter?: string, search?: string) => {
-      const params = new URLSearchParams();
-      if (statusFilter && statusFilter !== "ALL") params.set("status", statusFilter);
-      if (search) params.set("search", search);
-      const q = params.toString() ? `?${params.toString()}` : "";
-      return request<any[]>(`/api/history${q}`);
+    get: async (): Promise<MetricsResponse> => {
+      const { data } = await apiClient.get("/api/metrics");
+      return data;
     },
   },
-  workspaces: {
-    list: () => request<any[]>("/api/workspaces"),
-    get: (id: string) => request<any>(`/api/workspaces/${id}`),
+
+  usage: {
+    get: async (limit = 200): Promise<UsageSummaryResponse> => {
+      const { data } = await apiClient.get(`/api/usage?limit=${limit}`);
+      return data;
+    },
+  },
+
+  settings: {
+    getPolicies: async (): Promise<WorkspacePolicy> => {
+      const { data } = await apiClient.get("/api/settings/policies");
+      return data;
+    },
+    updatePolicies: async (payload: WorkspacePolicy): Promise<WorkspacePolicy> => {
+      const { data } = await apiClient.put("/api/settings/policies", payload);
+      return data;
+    },
+  },
+
+  agents: {
+    listOverview: async (): Promise<AgentsOverviewResponse> => {
+      const { data } = await apiClient.get("/api/agents");
+      return data;
+    },
+    updateConfig: async (
+      role: string,
+      payload: {
+        enabled?: boolean;
+        model_provider?: string;
+        model_name?: string;
+        temperature?: number;
+        max_tokens?: number;
+        timeout_seconds?: number;
+      }
+    ) => {
+      const { data } = await apiClient.put(`/api/agents/${encodeURIComponent(role)}`, payload);
+      return data;
+    },
+  },
+
+  github: {
+    status: async (): Promise<{
+      app_configured: boolean;
+      connected: boolean;
+      installations_count: number;
+      repositories_count: number;
+      installations: GitHubInstallationItem[];
+    }> => {
+      const { data } = await apiClient.get("/api/github/status");
+      return data;
+    },
+    getInstallUrl: async (): Promise<{
+      install_url: string;
+      state: string;
+      app_configured: boolean;
+    }> => {
+      const { data } = await apiClient.get("/api/github/install-url");
+      return data;
+    },
+    registerInstallation: async (payload: {
+      installation_id: number;
+      setup_action?: string;
+      state?: string;
+    }) => {
+      const { data } = await apiClient.post("/api/github/installations/register", payload);
+      return data;
+    },
+    connectPat: async (payload: {
+      personal_access_token: string;
+      account_label?: string;
+    }) => {
+      const { data } = await apiClient.post("/api/github/pat/connect", payload);
+      return data;
+    },
+    disconnectInstallation: async (installationId: number) => {
+      const { data } = await apiClient.delete(`/api/github/installations/${installationId}`);
+      return data;
+    },
+  },
+
+  repositories: {
+    list: async (search?: string): Promise<RepositoryItem[]> => {
+      const qs = search ? `?search=${encodeURIComponent(search)}` : "";
+      const { data } = await apiClient.get(`/api/repositories${qs}`);
+      return data;
+    },
+    sync: async (): Promise<{ synced_count: number; repositories: RepositoryItem[]; errors: string[] }> => {
+      const { data } = await apiClient.post("/api/repositories/sync");
+      return data;
+    },
+    listBranches: async (
+      repoId: string
+    ): Promise<{ repository_id: string; full_name: string; default_branch: string; branches: BranchItem[] }> => {
+      const { data } = await apiClient.get(`/api/repositories/${encodeURIComponent(repoId)}/branches`);
+      return data;
+    },
+    refreshIndex: async (repoId: string): Promise<RepositoryItem> => {
+      const { data } = await apiClient.post(`/api/repositories/${encodeURIComponent(repoId)}/index`);
+      return data;
+    },
+    remove: async (repoId: string) => {
+      const { data } = await apiClient.delete(`/api/repositories/${encodeURIComponent(repoId)}`);
+      return data;
+    },
+  },
+
+  tasks: {
+    list: async (params?: { status?: string; search?: string }): Promise<TaskItem[]> => {
+      const sp = new URLSearchParams();
+      if (params?.status) sp.set("status", params.status);
+      if (params?.search) sp.set("search", params.search);
+      const q = sp.toString();
+      const { data } = await apiClient.get(`/api/tasks${q ? `?${q}` : ""}`);
+      return data;
+    },
+    get: async (taskId: string): Promise<TaskItem> => {
+      const { data } = await apiClient.get(`/api/tasks/${encodeURIComponent(taskId)}`);
+      return data;
+    },
+    create: async (payload: {
+      repository_id: string;
+      title: string;
+      description: string;
+      branch?: string;
+      acceptance_criteria?: string[];
+      constraints?: string[];
+      execution_policy?: string;
+      task_type?: "engineering_task" | "full_repository_health_audit";
+      audit_mode?: "audit_only" | "audit_and_fix";
+      audit_scope?: string;
+      idempotency_key?: string;
+    }): Promise<TaskItem> => {
+      const { data } = await apiClient.post("/api/tasks", payload);
+      return data;
+    },
+    execute: async (taskId: string): Promise<TaskItem> => {
+      const { data } = await apiClient.post(`/api/tasks/${encodeURIComponent(taskId)}/execute`);
+      return data;
+    },
+    retry: async (taskId: string): Promise<TaskItem> => {
+      const { data } = await apiClient.post(`/api/tasks/${encodeURIComponent(taskId)}/retry`);
+      return data;
+    },
+    cancel: async (taskId: string, reason?: string): Promise<TaskItem> => {
+      const { data } = await apiClient.post(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, { reason });
+      return data;
+    },
+    remove: async (taskId: string) => {
+      const { data } = await apiClient.delete(`/api/tasks/${encodeURIComponent(taskId)}`);
+      return data;
+    },
+    events: async (taskId: string): Promise<TaskEventItem[]> => {
+      const { data } = await apiClient.get(`/api/tasks/${encodeURIComponent(taskId)}/events`);
+      return data;
+    },
+    runs: async (taskId: string): Promise<AgentRunItem[]> => {
+      const { data } = await apiClient.get(`/api/tasks/${encodeURIComponent(taskId)}/runs`);
+      return data;
+    },
+    tools: async (taskId: string): Promise<ToolCallItem[]> => {
+      const { data } = await apiClient.get(`/api/tasks/${encodeURIComponent(taskId)}/tools`);
+      return data;
+    },
+    steps: async (taskId: string): Promise<TaskStepItem[]> => {
+      const { data } = await apiClient.get(`/api/tasks/${encodeURIComponent(taskId)}/steps`);
+      return data;
+    },
+    streamUrl: (taskId: string): string => {
+      const token = getToken();
+      const orgId = getActiveOrganizationId();
+      const sp = new URLSearchParams();
+      if (token) sp.set("token", token);
+      if (orgId) sp.set("org_id", orgId);
+      const q = sp.toString();
+      const qs = q ? `?${q}` : "";
+      return `${resolveApiBaseUrl()}/api/tasks/${encodeURIComponent(taskId)}/events/stream${qs}`;
+    },
+  },
+
+  approvals: {
+    list: async (statusFilter?: string): Promise<ApprovalItem[]> => {
+      const qs = statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : "";
+      const { data } = await apiClient.get(`/api/approvals${qs}`);
+      return data;
+    },
+    approve: async (approvalId: string, reason?: string) => {
+      const { data } = await apiClient.post(`/api/approvals/${encodeURIComponent(approvalId)}/approve`, { reason });
+      return data;
+    },
+    reject: async (approvalId: string, reason?: string) => {
+      const { data } = await apiClient.post(`/api/approvals/${encodeURIComponent(approvalId)}/reject`, { reason });
+      return data;
+    },
+  },
+
+  audits: {
+    create: async (payload: {
+      repository_id: string;
+      branch?: string;
+      audit_mode: "audit_only" | "audit_and_fix";
+      audit_scope?: string;
+      title?: string;
+      description?: string;
+      acceptance_criteria?: string[];
+      constraints?: string[];
+      execution_policy?: string;
+      idempotency_key?: string;
+    }): Promise<{ audit: RepositoryAuditItem; task: TaskItem }> => {
+      const { data } = await apiClient.post("/api/audits", payload);
+      return data;
+    },
+    list: async (params?: {
+      repository_id?: string;
+      audit_mode?: string;
+      status?: string;
+    }): Promise<RepositoryAuditItem[]> => {
+      const sp = new URLSearchParams();
+      if (params?.repository_id) sp.set("repository_id", params.repository_id);
+      if (params?.audit_mode) sp.set("audit_mode", params.audit_mode);
+      if (params?.status) sp.set("status", params.status);
+      const q = sp.toString();
+      const { data } = await apiClient.get(`/api/audits${q ? `?${q}` : ""}`);
+      return data;
+    },
+    get: async (auditId: string): Promise<AuditDetailResponse> => {
+      const { data } = await apiClient.get(`/api/audits/${encodeURIComponent(auditId)}`);
+      return data;
+    },
+    files: async (
+      auditId: string,
+      params?: {
+        category?: string;
+        inspection_status?: string;
+        ecosystem?: string;
+        search?: string;
+        skip?: number;
+        limit?: number;
+      }
+    ): Promise<{ audit_id: string; total: number; skip: number; limit: number; items: RepositoryAuditFileItem[] }> => {
+      const sp = new URLSearchParams();
+      if (params?.category) sp.set("category", params.category);
+      if (params?.inspection_status) sp.set("inspection_status", params.inspection_status);
+      if (params?.ecosystem) sp.set("ecosystem", params.ecosystem);
+      if (params?.search) sp.set("search", params.search);
+      if (params?.skip !== undefined) sp.set("skip", String(params.skip));
+      if (params?.limit !== undefined) sp.set("limit", String(params.limit));
+      const q = sp.toString();
+      const { data } = await apiClient.get(`/api/audits/${encodeURIComponent(auditId)}/files${q ? `?${q}` : ""}`);
+      return data;
+    },
+    findings: async (
+      auditId: string,
+      params?: {
+        severity?: string;
+        nature?: string;
+        category?: string;
+        root_cause_id?: string;
+        skip?: number;
+        limit?: number;
+      }
+    ): Promise<{ audit_id: string; total: number; skip: number; limit: number; items: AuditFindingItem[] }> => {
+      const sp = new URLSearchParams();
+      if (params?.severity) sp.set("severity", params.severity);
+      if (params?.nature) sp.set("nature", params.nature);
+      if (params?.category) sp.set("category", params.category);
+      if (params?.root_cause_id) sp.set("root_cause_id", params.root_cause_id);
+      if (params?.skip !== undefined) sp.set("skip", String(params.skip));
+      if (params?.limit !== undefined) sp.set("limit", String(params.limit));
+      const q = sp.toString();
+      const { data } = await apiClient.get(`/api/audits/${encodeURIComponent(auditId)}/findings${q ? `?${q}` : ""}`);
+      return data;
+    },
+    report: async (auditId: string): Promise<{
+      audit_id: string;
+      task_id: string;
+      headline: string;
+      clean_within_scope: boolean;
+      markdown_report: string;
+      summary: AuditSummaryItem;
+    }> => {
+      const { data } = await apiClient.get(`/api/audits/${encodeURIComponent(auditId)}/report`);
+      return data;
+    },
+    cancel: async (auditId: string) => {
+      const { data } = await apiClient.post(`/api/audits/${encodeURIComponent(auditId)}/cancel`);
+      return data;
+    },
+  },
+
+  pullRequests: {
+    list: async (state?: string): Promise<PullRequestItem[]> => {
+      const qs = state ? `?state=${encodeURIComponent(state)}` : "";
+      const { data } = await apiClient.get(`/api/pull-requests${qs}`);
+      return data;
+    },
+  },
+
+  history: {
+    get: async (search?: string): Promise<{
+      tasks: TaskItem[];
+      audit_logs: Array<{
+        id: string;
+        action: string;
+        actor_type: string;
+        actor_id?: string | null;
+        resource: string;
+        result: string;
+        details: Record<string, unknown>;
+        created_at: string;
+      }>;
+    }> => {
+      const qs = search ? `?search=${encodeURIComponent(search)}` : "";
+      const { data } = await apiClient.get(`/api/history${qs}`);
+      return data;
+    },
   },
 };
+
+export default api;

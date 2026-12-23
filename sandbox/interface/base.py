@@ -1,7 +1,8 @@
-"""Sandbox provider base interface — matches LocalProcessSandbox API."""
+"""Sandbox provider base interface."""
 from abc import ABC, abstractmethod
-from typing import Optional, List
+from typing import List, Optional
 from pydantic import BaseModel
+from packages.contracts.models import DiffSummary
 
 
 class SandboxExecutionResult(BaseModel):
@@ -19,7 +20,7 @@ class SandboxExecutionResult(BaseModel):
 
 
 class SandboxProvider(ABC):
-    """Abstract base class for sandbox execution providers."""
+    """Abstract base class for isolated sandbox execution providers."""
 
     @abstractmethod
     async def create_workspace(self, workspace_id: str) -> str: ...
@@ -31,6 +32,9 @@ class SandboxProvider(ABC):
     async def read_file(self, workspace_id: str, file_path: str) -> str: ...
 
     @abstractmethod
+    async def delete_file(self, workspace_id: str, file_path: str) -> None: ...
+
+    @abstractmethod
     async def list_files(self, workspace_id: str, sub_path: str = "") -> List[str]: ...
 
     @abstractmethod
@@ -40,6 +44,9 @@ class SandboxProvider(ABC):
         command: str,
         timeout: Optional[int] = None,
     ) -> SandboxExecutionResult: ...
+
+    @abstractmethod
+    async def collect_diff(self, workspace_id: str) -> DiffSummary: ...
 
     @abstractmethod
     async def destroy_workspace(self, workspace_id: str) -> None: ...

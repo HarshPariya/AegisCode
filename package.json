@@ -1,11 +1,13 @@
 {
   "name": "aegiscode-monorepo",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "private": true,
   "scripts": {
     "dev": "powershell -ExecutionPolicy Bypass -File ./run_web.ps1",
     "dev:api": "powershell -ExecutionPolicy Bypass -File ./run_api.ps1",
-    "dev:both": "powershell -ExecutionPolicy Bypass -Command \"Start-Process powershell -ArgumentList '-ExecutionPolicy Bypass -File ./run_api.ps1'; Start-Process powershell -ArgumentList '-ExecutionPolicy Bypass -File ./run_web.ps1'\"",
+    "dev:worker": "powershell -ExecutionPolicy Bypass -File ./run_worker.ps1",
+    "dev:both": "powershell -ExecutionPolicy Bypass -File ./start_aegiscode.ps1",
+    "dev:all": "powershell -ExecutionPolicy Bypass -File ./start_aegiscode.ps1",
     "build": "cd apps/web && npm run build",
     "lint": "cd apps/web && npm run lint",
     "test": "cd apps/web && npm run lint",

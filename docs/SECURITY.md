@@ -1,74 +1,30 @@
-# AegisCode — Security Architecture & Guidelines
+# AegisCode — Security Architecture & Controls
 
-## 1. Security Overview
-
-Security is a foundational pillar of AegisCode. Because the platform autonomously inspects third-party repositories and executes code, defensive controls are implemented at every layer.
+**Updated:** 2026-12-21
 
 ---
 
-## 2. Authentication & Authorization (RBAC)
+## 1. Fail-Closed Production Configuration & Startup
 
-### 2.1 Multi-Tenant Organization Isolation
+- `Settings.validate_production_startup()` blocks API (`services/api/main.py`) and Worker (`services/worker/main.py`) boot in `ENVIRONMENT=production` if any required secret (`SECRET_KEY`, `JWT_SECRET_KEY`, `ENCRYPTION_KEY`, `MONGODB_URI`, `E2B_API_KEY`, `MODEL_API_KEY`) is missing, weak, or using localhost/dev defaults, if `RUN_EMBEDDED_WORKER=true`, if `SANDBOX_PROVIDER != "e2b"`, or if `ALLOWED_ORIGINS` is empty/wildcard/localhost.
 
-- Every core entity (`Task`, `Repository`, `Project`, `AuditLog`, `AgentRun`) is partitioned by `organization_id`.
-- Database queries enforce mandatory tenant scoping:
+## 2. Authentication, Sessions, OAuth & RBAC
 
-  ```python
-  # Safe scoped query
-  db.tasks.find_one({"_id": task_id, "organization_id": current_org_id})
-  ```
+- **Password Security:** Passwords require 8+ characters combining letters and digits (`validate_password_strength`), hashed cleanly with `bcrypt`.
+- **JWT Session Tokens & Revocation:** Tokens carry unique `jti`, `iat`, `exp`, and `type="access"` claims signed with dedicated `JWT_SECRET_KEY` (`HS256`). `POST /api/auth/logout` records the token `jti` in `revoked_tokens` with an automatic TTL index matching `expires_at`; protected routes and SSE streams reject revoked or expired JWTs (`401`).
+- **Google Sign-In Validation:** Backend verifies RSA signatures against Google's official JWKS keys (`https://www.googleapis.com/oauth2/v3/certs`), checks `iss`, `exp`, `aud == GOOGLE_CLIENT_ID`, and `email_verified`, or verifies access tokens with `aud` parity against Google `userinfo`/`tokeninfo`.
+- **Multi-Tenant Isolation & RBAC:** Every workspace resource (`repositories`, `tasks`, `task_events`, `approvals`, `pull_requests`, `agent_configs`, `workspace_policies`, `usage_records`, `audit_logs`, and all 8 `repository_audit*` / `audit_*` collections across all 27 collections) scopes strictly by `organization_id` after verifying `Membership`. `VIEWER` accounts cannot mutate tasks, PATs, policies, agent configs, or approvals (`403`).
 
-- Cross-organization queries are rejected at the repository/middleware layer.
+## 3. Secrets & Cryptography
 
-### 2.2 Roles and Permissions
+- **Encryption at Rest:** Stored GitHub PATs/tokens in `github_installations.access_token` are encrypted with Fernet (`AES-128-CBC + HMAC-SHA256`, prefixed `enc:v1:`) using `ENCRYPTION_KEY`, with seamless key rotation via `ENCRYPTION_KEY_PREVIOUS` / `ENCRYPTION_FALLBACK_KEYS` (`MultiFernet`) and `python -m scripts.migrate_db --reencrypt-tokens`. Plaintext tokens are never returned by API serializers.
+- **Secret Redaction:** `packages/shared/logging.py` strips GitHub tokens (`ghp_`, `github_pat_`, `gho_`, `ghs_`), Groq/OpenAI/Anthropic/Google API keys, Bearer JWTs, `Authorization: token ...`, and MongoDB credentials from logs, findings, command outputs, and SSE streams.
+- **API & UI Integrity:** No unauthenticated `/api/metrics` or `/api/agents` endpoints; `/api/auth/config` never exposes secrets; `ALLOWED_ORIGINS` strictly validates exact origins with no wildcard reflection.
 
-- `OWNER`: Full administrative control, billing, organization deletion, policy editing.
-- `ADMIN`: Repository connections, team management, policy configuration.
-- `MEMBER`: Task creation, task approval within policy limits, PR trigger.
-- `VIEWER`: Read-only access to task execution logs, diffs, and metrics.
+## 4. Sandbox Isolation, GitHub & Webhook Defenses
 
----
-
-## 3. Sandboxed Code Execution & Command Security
-
-1. **Isolation**: Untrusted code runs in ephemeral Docker containers with:
-   - Resource quotas: CPU (max 2 cores), Memory (max 2048 MB), PIDs (max 100).
-   - Network isolation: Disabled during test execution unless explicitly required for package fetching.
-   - Non-root user: Executes as UID 1000.
-   - Read-only root filesystem with ephemeral `/workspace` mount.
-2. **Command Allowlisting**:
-   Only explicitly approved commands are permitted:
-   - Tests: `pytest`, `python -m pytest`, `npm test`, `pnpm test`, `cargo test`, `go test`.
-   - Linters/Typecheck: `ruff`, `flake8`, `mypy`, `tsc`, `npm run lint`.
-   - Build: `npm run build`, `pnpm build`.
-   - Prohibited: Shell redirection (`>`, `|`), `curl`, `wget`, `rm -rf /`, `sudo`, `chmod +s`, environment variable dumps (`env`, `printenv`).
-
----
-
-## 4. Prompt Injection Defenses
-
-1. **Untrusted Context Framing**:
-   Repository files and web searches are wrapped in security delimiters:
-
-   ```text
-   <UNTRUSTED_REPOSITORY_DATA source="{filename}">
-   ... file contents ...
-   </UNTRUSTED_REPOSITORY_DATA>
-   ```
-
-2. **Instruction Isolation**:
-   System prompts enforce that instructions inside `<UNTRUSTED_REPOSITORY_DATA>` cannot supersede core platform guidelines or trigger privileged tool invocations.
-3. **Static Heuristic Scanner**:
-   Input and retrieved chunks are scanned for known jailbreak tokens, base64 payload strings, and instructions attempting to override system directives.
-
----
-
-## 5. Secret Management & Redaction
-
-- Real secrets (GitHub App private keys, MongoDB credentials, LLM keys) are loaded strictly via environment variables.
-- Structured loggers and SSE event broadcasters implement an automatic redaction filter for:
-  - AWS Access Keys / Secret Keys
-  - GitHub Personal Access Tokens & App Tokens (`ghp_`, `ghs_`)
-  - OpenAI / Anthropic API keys (`sk-...`)
-  - Private RSA / Ed25519 PEM blocks
-  - Database URI credentials
+- **Remote E2B Isolation:** Production mandates `SANDBOX_PROVIDER=e2b` with `allow_internet=False` and zero control-plane/GitHub tokens mounted inside sandboxes.
+- **Archive & Path Safety:** `GitHubAppClient.download_archive_with_manifest` normalizes paths via `posixpath` and rejects `..` traversal, symlinks (`S_ISLNK`), null bytes, absolute paths, and `.git/` entries before sandbox hydration; `validate_safe_relative_path` enforces the same boundary across file reads/writes/deletes.
+- **Command & MCP Allowlists:** `validate_sandbox_command` restricts execution to vetted test/lint/diff commands (without blocking legitimate paths like `tests/env/...`) and rejects chaining, shell metacharacters, `curl`/`wget`/`pip`/`env`/`printenv`/`export`/`set`; `MCPGateway` enforces schema validation, workspace isolation, and role tool allowlists.
+- **Protected Branches & App State Binding:** `commit_and_push_branch` refuses writes to `base_branch` or protected names (`main`, `master`, `production`, `prod`) and checks `expected_base_sha` against stale heads; `POST /api/github/installations/register` verifies HMAC-signed `state` (required in production) and blocks cross-organization `installation_id` hijacking (`403`).
+- **Webhooks & Prompt Injection:** `/api/github/webhooks` requires constant-time HMAC-SHA256 `X-Hub-Signature-256` and deduplicates deliveries in `webhook_deliveries`; untrusted repository content is wrapped in `<UNTRUSTED_REPOSITORY_DATA>` tags and scanned by `SecurityAgent` (including security gate weakening checks on diffs).

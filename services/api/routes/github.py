@@ -1,646 +1,483 @@
-"""GitHub App management, OAuth connect flow, and webhook endpoints."""
+"""GitHub App OAuth/installation, encrypted PAT connection, repo sync, and verified webhooks."""
+from __future__ import annotations
+
+import asyncio
+import base64
 import hashlib
-import hmac as hmac_lib
+import hmac
+import json
+import secrets
 import time
 from typing import Optional
-import httpx
-from pydantic import BaseModel
-from fastapi import APIRouter, HTTPException, Depends, Header, Request, Query, status
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import RedirectResponse
-from integrations.github.client import GitHubAppClient
-from integrations.github.webhooks import verify_github_signature, handle_github_webhook_event
-from services.api.dependencies import get_current_user, get_current_organization
-from database.models.user import User, Organization
+import httpx
+from urllib.parse import urlencode
+from pydantic import BaseModel, Field
+
 from database.models.repository import GitHubInstallation
-from database.repositories.repository_repository import RepositoryRepository, GitHubInstallationRepository
+from database.models.user import Organization, User
+from database.repositories.audit_repository import AuditRepository
+from database.repositories.repository_repository import (
+    GitHubInstallationRepository,
+    RepositoryRepository,
+)
+from database.repositories.user_repository import UserRepository
+from integrations.github.client import GitHubAppClient
+from integrations.github.webhooks import handle_github_webhook_event, verify_github_signature
 from packages.config.settings import get_settings
+from packages.shared.constants import OrganizationRole
+from packages.shared.errors import GitHubIntegrationError, SecurityBlockError
 from packages.shared.logging import get_logger
+from services.api.dependencies import get_current_organization, get_current_user, require_org_role
+from services.api.rate_limit import rate_limit_sensitive
 
 logger = get_logger("aegiscode.routes.github")
-
-router = APIRouter(prefix="/api/github", tags=["GitHub Integration"])
-
-_STATE_COOKIE = "aegis_gh_state"
-_STATE_TTL = 600  # 10 minutes
+router = APIRouter(prefix="/api/github", tags=["GitHub"])
 
 
-def _sign_state(secret: str, org_id: str, user_id: str, ts: int) -> str:
-    """Generate HMAC-SHA256 state token for GitHub OAuth CSRF protection."""
-    msg = f"{org_id}:{user_id}:{ts}".encode()
-    return hmac_lib.new(secret.encode(), msg, hashlib.sha256).hexdigest()
-
-
-def _make_state_token(settings, org_id: str, user_id: str) -> str:
-    ts = int(time.time())
-    sig = _sign_state(settings.SECRET_KEY, org_id, user_id, ts)
-    return f"{org_id}:{user_id}:{ts}:{sig}"
-
-
-def _verify_state_token(settings, token: str) -> bool:
-    try:
-        parts = token.split(":")
-        if len(parts) != 4:
-            return False
-        org_id, user_id, ts_str, provided_sig = parts
-        ts = int(ts_str)
-        if time.time() - ts > _STATE_TTL:
-            return False
-        expected = _sign_state(settings.SECRET_KEY, org_id, user_id, ts)
-        return hmac_lib.compare_digest(expected, provided_sig)
-    except Exception:
-        return False
-
-
-@router.get("/status")
-async def github_status(
-    current_user: User = Depends(get_current_user),
-    current_org: Organization = Depends(get_current_organization),
-):
-    """Return GitHub App connection status strictly for the authenticated organization."""
-    client = GitHubAppClient()
-    gh_install_repo = GitHubInstallationRepository()
-    repo_repo = RepositoryRepository()
-    settings = get_settings()
-
-    app_slug = getattr(settings, "GITHUB_APP_SLUG", None) or getattr(settings, "GITHUB_APP_NAME", None) or "aegiscode"
-    install_url = f"https://github.com/apps/{app_slug}/installations/new"
-
-    installations = await gh_install_repo.list_by_org(current_org.id)
-    repos = await repo_repo.list_by_org(current_org.id, limit=2000)
-
-    first_inst = installations[0] if installations else None
-
-    return {
-        "app_configured": client.is_configured,
-        "app_slug": app_slug,
-        "install_url": install_url,
-        "connected": len(installations) > 0,
-        "auth_type": getattr(first_inst, "auth_type", "app") if first_inst else None,
-        "account_login": first_inst.account_login if first_inst else None,
-        "installations": [
-            {
-                "installation_id": inst.installation_id,
-                "account_login": inst.account_login,
-                "account_type": inst.account_type,
-                "auth_type": getattr(inst, "auth_type", "app"),
-            }
-            for inst in installations
-        ],
-        "repository_count": len(repos),
-    }
-
-
-
-@router.delete("/installations/{installation_id}")
-async def disconnect_installation(
-    installation_id: str,
-    current_user: User = Depends(get_current_user),
-    current_org: Organization = Depends(get_current_organization),
-):
-    """Disconnect a GitHub installation and remove associated repositories for this organization."""
-    gh_install_repo = GitHubInstallationRepository()
-    repo_repo = RepositoryRepository()
-
-    deleted_repos = await repo_repo.delete_by_installation(current_org.id, installation_id)
-    deleted_inst = await gh_install_repo.delete_by_installation_and_org(installation_id, current_org.id)
-
-    logger.info(f"Disconnected installation {installation_id} from org {current_org.id}. Deleted repos: {deleted_repos}, deleted inst: {deleted_inst}")
-    return {
-        "status": "disconnected",
-        "installation_id": installation_id,
-        "repositories_removed": deleted_repos,
-    }
-
-
-@router.delete("/disconnect")
-@router.post("/disconnect")
-async def disconnect_all(
-    current_user: User = Depends(get_current_user),
-    current_org: Organization = Depends(get_current_organization),
-):
-    """Disconnect all GitHub installations and remove all repositories for this organization."""
-    gh_install_repo = GitHubInstallationRepository()
-    repo_repo = RepositoryRepository()
-
-    deleted_repos = await repo_repo.delete_by_org(current_org.id)
-    deleted_inst = await gh_install_repo.delete_by_org(current_org.id)
-
-    logger.info(f"Disconnected all GitHub access for org {current_org.id}. Deleted {deleted_repos} repos, {deleted_inst} installations.")
-    return {
-        "status": "disconnected",
-        "repositories_removed": deleted_repos,
-    }
-
-
-@router.get("/connect-url")
-async def get_connect_url(
-    current_user: User = Depends(get_current_user),
-    current_org: Organization = Depends(get_current_organization),
-):
-    """Return the GitHub App installation URL with a signed CSRF state token.
-    The frontend calls this as a normal API request (with Authorization header),
-    then redirects to the returned URL. This avoids the broken pattern of
-    redirecting through the backend which strips the Bearer token.
-    """
-    settings = get_settings()
-    app_slug = getattr(settings, "GITHUB_APP_SLUG", None) or getattr(settings, "GITHUB_APP_NAME", None) or "aegiscode"
-
-    state_token = _make_state_token(settings, str(current_org.id), str(current_user.id))
-    install_url = f"https://github.com/apps/{app_slug}/installations/new?state={state_token}"
-
-    return {
-        "install_url": install_url,
-        "state": state_token,
-        "app_slug": app_slug,
-    }
-
-
-class ConnectPatRequest(BaseModel):
-    token: str
-
-
-@router.post("/connect-pat")
-async def connect_pat(
-    req: ConnectPatRequest,
-    current_user: User = Depends(get_current_user),
-    current_org: Organization = Depends(get_current_organization),
-):
-    """Connect a user's GitHub account and repositories via Personal Access Token (PAT).
-    This provides an instant, foolproof connection scoped strictly to the authenticated organization.
-    """
-    token = req.token.strip()
-    if not token:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Personal Access Token is required.")
-
-    # 1. Verify token by requesting GitHub authenticated user profile
-    async with httpx.AsyncClient() as http:
-        try:
-            user_resp = await http.get(
-                "https://api.github.com/user",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github.v3+json",
-                    "User-Agent": "AegisCode-App",
-                },
-                timeout=12.0,
-            )
-        except Exception as e:
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"Failed to connect to GitHub API: {e}")
-
-        if user_resp.status_code == 401:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid GitHub Personal Access Token. Please verify your token has 'repo' scope."
-            )
-        if user_resp.status_code != 200:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"GitHub API returned HTTP {user_resp.status_code}: {user_resp.text}"
-            )
-
-        user_data = user_resp.json()
-        account_login = user_data.get("login", "")
-        account_type = user_data.get("type", "User")
-        target_id = user_data.get("id", 0)
-
-        # 2. Fetch ALL user repositories using full pagination (no hardcoded limit)
-        all_repos = []
-        page = 1
-        while True:
-            repos_resp = await http.get(
-                "https://api.github.com/user/repos",
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Accept": "application/vnd.github.v3+json",
-                    "User-Agent": "AegisCode-App",
-                },
-                params={
-                    "per_page": 100,
-                    "page": page,
-                    "sort": "updated",
-                    "affiliation": "owner,collaborator,organization_member"
-                },
-                timeout=15.0,
-            )
-            if repos_resp.status_code != 200:
-                break
-            page_data = repos_resp.json()
-            if not page_data or not isinstance(page_data, list):
-                break
-            all_repos.extend(page_data)
-            if len(page_data) < 100:
-                # Last page — GitHub returns fewer than per_page when done
-                break
-            page += 1
-
-    # 3. Store/upsert installation for this organization
-    gh_install_repo = GitHubInstallationRepository()
-    repo_repo = RepositoryRepository()
-
-    # Disconnect previous installations for this org to keep a clean 1-to-1 link
-    existing_insts = await gh_install_repo.list_by_org(current_org.id)
-    for old_inst in existing_insts:
-        await repo_repo.delete_by_installation(current_org.id, old_inst.installation_id)
-        await gh_install_repo.delete_by_installation_and_org(old_inst.installation_id, current_org.id)
-
-    installation = GitHubInstallation(
-        organization_id=current_org.id,
-        installation_id=target_id or int(time.time()),
-        account_login=account_login,
-        account_type=account_type,
-        target_id=target_id,
-        auth_type="pat",
-        access_token=token,
-    )
-    await gh_install_repo.upsert(installation)
-
-    # 4. Upsert repositories into MongoDB
-    for repo_data in all_repos:
-        await repo_repo.upsert_from_github(
-            organization_id=current_org.id,
-            github_installation_id=installation.installation_id,
-            repo_data=repo_data,
-        )
-
-    logger.info(f"Connected PAT for @{account_login} in org {current_org.id}. Synced {len(all_repos)} repos.")
-    return {
-        "status": "connected",
-        "installation_id": installation.installation_id,
-        "account_login": account_login,
-        "account_type": account_type,
-        "auth_type": "pat",
-        "repositories_synced": len(all_repos),
-    }
-
-
-
-class LinkExistingRequest(BaseModel):
-    identifier: str
-
-
-@router.post("/link-existing")
-async def link_existing_installation(
-    req: LinkExistingRequest,
-    current_user: User = Depends(get_current_user),
-    current_org: Organization = Depends(get_current_organization),
-):
-    """Link an already-installed GitHub App installation by username or installation ID.
-    Allows users who have already installed the app to connect without getting stuck in GitHub sudo settings.
-    """
-    identifier = req.identifier.strip()
-    if not identifier:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="GitHub username or installation ID is required.")
-
-    client = GitHubAppClient()
-    if not client.is_configured:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="GitHub App is not configured on this server. Please use Personal Access Token (PAT) connection instead."
-        )
-
-    inst_data = None
-    installation_id = None
-    app_jwt = client.generate_app_jwt()
-
-    async with httpx.AsyncClient() as http:
-        if identifier.isdigit():
-            inst_id_int = int(identifier)
-            resp = await http.get(
-                f"https://api.github.com/app/installations/{inst_id_int}",
-                headers={"Authorization": f"Bearer {app_jwt}", "Accept": "application/vnd.github.v3+json"},
-                timeout=10.0,
-            )
-            if resp.status_code == 200:
-                inst_data = resp.json()
-                installation_id = inst_id_int
-        else:
-            # First try looking up installation for user
-            resp = await http.get(
-                f"https://api.github.com/users/{identifier}/installation",
-                headers={"Authorization": f"Bearer {app_jwt}", "Accept": "application/vnd.github.v3+json"},
-                timeout=10.0,
-            )
-            if resp.status_code == 200:
-                inst_data = resp.json()
-                installation_id = inst_data.get("id")
-            else:
-                # Search list_installations
-                all_insts = await client.list_installations()
-                for item in all_insts:
-                    if item.get("account", {}).get("login", "").lower() == identifier.lower():
-                        inst_data = item
-                        installation_id = item.get("id")
-                        break
-
-    if not inst_data or not installation_id:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No GitHub App installation found for '{identifier}'. If you haven't installed the AegisCode App, click 'Install GitHub App' first, or connect with a Personal Access Token."
-        )
-
-    account_login = inst_data.get("account", {}).get("login", "")
-    account_type = inst_data.get("account", {}).get("type", "User")
-
-    gh_install_repo = GitHubInstallationRepository()
-    repo_repo = RepositoryRepository()
-
-    # Clean old installations for org
-    existing_insts = await gh_install_repo.list_by_org(current_org.id)
-    for old_inst in existing_insts:
-        await repo_repo.delete_by_installation(current_org.id, old_inst.installation_id)
-        await gh_install_repo.delete_by_installation_and_org(old_inst.installation_id, current_org.id)
-
-    installation = GitHubInstallation(
-        organization_id=current_org.id,
-        installation_id=installation_id,
-        account_login=account_login,
-        account_type=account_type,
-        target_id=inst_data.get("target_id", 0),
-        permissions=inst_data.get("permissions", {}),
-        events=inst_data.get("events", []),
-        auth_type="app",
-    )
-    await gh_install_repo.upsert(installation)
-
-    # Sync repositories
-    synced_count = 0
-    try:
-        gh_repos = await client.list_repositories(installation_id)
-        for r_data in gh_repos:
-            await repo_repo.upsert_from_github(
-                organization_id=current_org.id,
-                github_installation_id=installation_id,
-                repo_data=r_data,
-            )
-        synced_count = len(gh_repos)
-    except Exception as exc:
-        logger.error(f"Error syncing repos during link_existing: {exc}")
-
-    return {
-        "status": "connected",
-        "installation_id": installation_id,
-        "account_login": account_login,
-        "account_type": account_type,
-        "auth_type": "app",
-        "repositories_synced": synced_count,
-    }
-
-
-class RegisterInstallationRequest(BaseModel):
+class InstallationRegisterRequest(BaseModel):
     installation_id: int
+    setup_action: Optional[str] = "install"
     state: Optional[str] = None
 
 
-@router.post("/installations/register")
-async def register_installation(
-    req: RegisterInstallationRequest,
+class PATConnectRequest(BaseModel):
+    personal_access_token: str = Field(min_length=10, max_length=256)
+    account_label: Optional[str] = None
+
+
+def _sign_state_token(user_id: str, org_id: str, ttl_seconds: int = 900) -> str:
+    settings = get_settings()
+    payload = json.dumps(
+        {
+            "uid": user_id,
+            "oid": org_id,
+            "nonce": secrets.token_urlsafe(12),
+            "exp": int(time.time()) + ttl_seconds,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(payload).decode("utf-8")
+    sig = hmac.new(settings.resolved_jwt_secret.encode("utf-8"), b64.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{b64}.{sig}"
+
+
+def _verify_state_token(token: str, expected_org_id: str) -> dict:
+    settings = get_settings()
+    if "." not in token:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Malformed GitHub OAuth state token.")
+    b64, sig = token.rsplit(".", 1)
+    expected_sig = hmac.new(
+        settings.resolved_jwt_secret.encode("utf-8"),
+        b64.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected_sig, sig):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Invalid GitHub OAuth state signature.")
+    try:
+        data = json.loads(base64.urlsafe_b64decode(b64.encode("utf-8")).decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Corrupted GitHub OAuth state.") from exc
+    if int(data.get("exp", 0)) < int(time.time()):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Expired GitHub OAuth state token.")
+    if data.get("oid") != expected_org_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="GitHub OAuth state organization mismatch.")
+    return data
+
+
+def _validate_pat_scopes(headers: httpx.Headers) -> None:
+    """Reject classic PATs that lack repo/public_repo scope before storing them."""
+    raw_scopes = headers.get("X-OAuth-Scopes")
+    if raw_scopes is None:
+        return  # Fine-grained PATs do not return X-OAuth-Scopes
+    scopes = {s.strip().lower() for s in raw_scopes.split(",") if s.strip()}
+    if not ({"repo", "public_repo"} & scopes):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "GitHub token is missing the 'repo' scope required to read repositories, "
+                "push branches, and create Pull Requests. Generate a new Classic PAT with 'repo' enabled."
+            ),
+        )
+
+
+async def _upsert_repositories_batch(
+    org_id: str,
+    installation_id: int,
+    repos_data: list[dict],
+    *,
+    prune_stale: bool = False,
+) -> list[dict]:
+    """Upsert synced GitHub repositories with bounded concurrency and optional stale-repo pruning."""
+    repo_repo = RepositoryRepository()
+    synced: list[dict] = []
+    if repos_data:
+        sem = asyncio.Semaphore(10)
+
+        async def _save(item: dict) -> dict:
+            async with sem:
+                saved = await repo_repo.upsert_from_github(org_id, installation_id, item)
+                return saved.model_dump()
+
+        synced = await asyncio.gather(*(_save(item) for item in repos_data))
+
+    if prune_stale:
+        active_gh_ids = {int(r["id"]) for r in repos_data if r.get("id") is not None}
+        existing = await repo_repo.list(
+            {"organization_id": org_id, "github_installation_id": installation_id},
+            limit=500,
+        )
+        for repo in existing:
+            if (
+                repo.organization_id == org_id
+                and repo.github_repo_id is not None
+                and int(repo.github_repo_id) not in active_gh_ids
+            ):
+                await repo_repo.delete(repo.id)
+    return synced
+
+
+def _serialize_installation(inst: GitHubInstallation) -> dict:
+    """Serialize installation safely — NEVER includes access_token."""
+    return {
+        "id": inst.id,
+        "organization_id": inst.organization_id,
+        "installation_id": inst.installation_id,
+        "account_login": inst.account_login,
+        "account_type": inst.account_type,
+        "auth_type": inst.auth_type,
+        "permissions": inst.permissions,
+        "created_at": inst.created_at.isoformat() if inst.created_at else None,
+        "updated_at": inst.updated_at.isoformat() if inst.updated_at else None,
+    }
+
+
+@router.get("/status")
+async def github_connection_status(
+    current_org: Organization = Depends(get_current_organization),
+):
+    """Return honest GitHub App readiness and sanitized workspace connections."""
+    gh_client = GitHubAppClient()
+    insts = await GitHubInstallationRepository().list_by_org(current_org.id)
+    repos = await RepositoryRepository().list_by_org(current_org.id, limit=500)
+    return {
+        "app_configured": gh_client.is_configured,
+        "connected": len(insts) > 0,
+        "installations_count": len(insts),
+        "repositories_count": len(repos),
+        "installations": [_serialize_installation(i) for i in insts],
+    }
+
+
+@router.get("/install-url")
+async def get_github_install_url(
     current_user: User = Depends(get_current_user),
     current_org: Organization = Depends(get_current_organization),
 ):
-    """Register a GitHub App installation for the authenticated user's organization.
-    Called by the frontend after GitHub redirects back with installation_id.
-    The user can only register installations that belong to their GitHub account.
-    """
-    client = GitHubAppClient()
-
-    if not client.is_configured:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="GitHub App is not configured on this server."
-        )
-
-    installation_id = req.installation_id
-    if not installation_id or installation_id <= 0:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid installation_id.")
-
-    # Fetch installation details from GitHub App API to confirm it exists and get account info
-    try:
-        app_jwt = client.generate_app_jwt()
-        import httpx
-        async with httpx.AsyncClient() as http:
-            resp = await http.get(
-                f"https://api.github.com/app/installations/{installation_id}",
-                headers={
-                    "Authorization": f"Bearer {app_jwt}",
-                    "Accept": "application/vnd.github.v3+json",
-                },
-                timeout=10.0,
-            )
-            if resp.status_code == 404:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Installation {installation_id} not found. Make sure you installed the AegisCode GitHub App on your account."
-                )
-            if resp.status_code != 200:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"Failed to verify installation with GitHub: HTTP {resp.status_code}"
-                )
-            inst_data = resp.json()
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f"GitHub API error: {exc}")
-
-    account_login = inst_data.get("account", {}).get("login", "")
-    account_type = inst_data.get("account", {}).get("type", "User")
-
-    # Persist installation — strictly scoped to the authenticated user's organization
-    gh_install_repo = GitHubInstallationRepository()
-    repo_repo = RepositoryRepository()
-
-    installation = GitHubInstallation(
-        organization_id=current_org.id,
-        installation_id=installation_id,
-        account_login=account_login,
-        account_type=account_type,
-        target_id=inst_data.get("target_id", 0),
-        permissions=inst_data.get("permissions", {}),
-        events=inst_data.get("events", []),
-    )
-    await gh_install_repo.upsert(installation)
-
-    # Sync all authorized repositories for this installation
-    synced_count = 0
-    try:
-        gh_repos = await client.list_repositories(installation_id)
-        for repo_data in gh_repos:
-            await repo_repo.upsert_from_github(
-                organization_id=current_org.id,
-                github_installation_id=installation_id,
-                repo_data=repo_data,
-            )
-        synced_count = len(gh_repos)
-        logger.info(
-            f"Registered installation {installation_id} (@{account_login}) "
-            f"for org {current_org.id} (user {current_user.id}). Synced {synced_count} repos."
-        )
-    except Exception as exc:
-        logger.error(f"Failed to sync repos after registration: {exc}")
-
+    """Generate a signed GitHub App installation URL."""
+    settings = get_settings()
+    gh_client = GitHubAppClient()
+    state = _sign_state_token(current_user.id, current_org.id)
+    app_slug = settings.GITHUB_APP_SLUG or "aegiscode"
+    install_url = f"https://github.com/apps/{app_slug}/installations/new?state={state}"
     return {
-        "status": "connected",
-        "installation_id": installation_id,
-        "account_login": account_login,
-        "account_type": account_type,
-        "repositories_synced": synced_count,
+        "install_url": install_url,
+        "state": state,
+        "app_configured": gh_client.is_configured,
+        "callback_url": settings.GITHUB_CALLBACK_URL or f"{settings.BACKEND_URL.rstrip('/')}/api/github/callback",
     }
 
 
 @router.get("/callback")
-async def github_callback_redirect(
-    request: Request,
-    installation_id: Optional[int] = Query(None),
-    setup_action: Optional[str] = Query(None),
-    code: Optional[str] = Query(None),
-    state: Optional[str] = Query(None),
+async def github_oauth_callback(
+    installation_id: Optional[int] = Query(default=None),
+    setup_action: Optional[str] = Query(default="install"),
+    state: Optional[str] = Query(default=None),
+    code: Optional[str] = Query(default=None),
 ):
-    """GitHub App installation callback — no authentication required here.
-    Forwards all params to the frontend which registers the installation using its JWT token.
-    Configure your GitHub App's 'Setup URL' and 'Callback URL' to point to:
-        http://localhost:8000/api/github/callback  (or your production backend URL)
-    """
+    """Receive GitHub App installation/OAuth redirect and forward cleanly to frontend /repositories."""
     settings = get_settings()
-    frontend_url = settings.FRONTEND_URL or "http://localhost:3000"
-
-    # Build frontend redirect URL preserving GitHub's params
-    params = []
-    if installation_id:
-        params.append(f"installation_id={installation_id}")
+    params = {}
+    if installation_id is not None:
+        params["installation_id"] = str(installation_id)
     if setup_action:
-        params.append(f"setup_action={setup_action}")
+        params["setup_action"] = setup_action
     if state:
-        params.append(f"state={state}")
+        params["state"] = state
     if code:
-        params.append(f"code={code}")
+        params["code"] = code
+    qs = f"?{urlencode(params)}" if params else ""
+    target = f"{settings.FRONTEND_URL.rstrip('/')}/repositories{qs}"
+    return RedirectResponse(url=target, status_code=status.HTTP_302_FOUND)
 
-    qs = "&".join(params)
-    target = f"{frontend_url}/repositories?{qs}" if qs else f"{frontend_url}/repositories"
-    return RedirectResponse(url=target, status_code=302)
+
+@router.post("/installations/register")
+async def register_installation(
+    req: InstallationRegisterRequest,
+    membership=Depends(require_org_role(OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.MEMBER)),
+    current_user: User = Depends(get_current_user),
+    current_org: Organization = Depends(get_current_organization),
+    _: None = Depends(rate_limit_sensitive),
+):
+    """Verify state token, validate App installation against GitHub API, and sync repositories."""
+    settings = get_settings()
+    if req.state:
+        _verify_state_token(req.state, current_org.id)
+    elif settings.is_production:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Signed GitHub state token is required to bind installation securely.",
+        )
+
+    inst_col = await GitHubInstallationRepository()._col()
+    claimed_other = await inst_col.find_one(
+        {"installation_id": req.installation_id, "organization_id": {"$ne": current_org.id}}
+    )
+    if claimed_other:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This GitHub App installation is already linked to another organization.",
+        )
+
+    gh_client = GitHubAppClient()
+    if not gh_client.is_configured:
+        raise GitHubIntegrationError(
+            "GitHub App credentials (GITHUB_APP_ID / GITHUB_PRIVATE_KEY) are not configured on the backend."
+        )
+
+    matched = await gh_client.get_installation(req.installation_id)
+    permissions = matched.get("permissions") or {}
+    gh_client.validate_installation_permissions(permissions)
+
+    account = matched.get("account") or {}
+    account_login = account.get("login") or f"installation-{req.installation_id}"
+    account_type = account.get("type") or "Organization"
+
+    repos_data = await gh_client.list_repositories(req.installation_id)
+
+    inst = GitHubInstallation(
+        organization_id=current_org.id,
+        installation_id=req.installation_id,
+        account_login=account_login,
+        account_type=account_type,
+        permissions=permissions,
+        events=matched.get("events") or [],
+        auth_type="app",
+        target_id=account.get("id"),
+    )
+    await GitHubInstallationRepository().upsert(inst)
+
+    synced = await _upsert_repositories_batch(current_org.id, req.installation_id, repos_data)
+
+    await AuditRepository().log_action(
+        organization_id=current_org.id,
+        user_id=current_user.id,
+        task_id="system",
+        actor_type="user",
+        actor_id=current_user.id,
+        action="GITHUB_APP_INSTALLED",
+        resource=f"installation:{req.installation_id}",
+        result="SUCCESS",
+        details={"account_login": account_login, "synced_count": len(synced)},
+    )
+    return {
+        "installation": _serialize_installation(inst),
+        "synced_count": len(synced),
+        "repositories": synced,
+    }
+
+
+@router.post("/pat/connect")
+async def connect_github_pat(
+    req: PATConnectRequest,
+    membership=Depends(require_org_role(OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.MEMBER)),
+    current_user: User = Depends(get_current_user),
+    current_org: Organization = Depends(get_current_organization),
+    _: None = Depends(rate_limit_sensitive),
+):
+    """Connect GitHub via encrypted Personal Access Token and sync accessible repositories."""
+    pat = req.personal_access_token.strip()
+    gh_client = GitHubAppClient()
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        user_resp = await client.get(
+            "https://api.github.com/user",
+            headers=gh_client._headers(pat, bearer=True),
+        )
+    if user_resp.status_code in (401, 403):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid, expired, or unauthorized GitHub Personal Access Token.",
+        )
+    if user_resp.status_code != 200:
+        raise GitHubIntegrationError(f"GitHub authentication failed (HTTP {user_resp.status_code}).")
+
+    _validate_pat_scopes(user_resp.headers)
+
+    gh_user = user_resp.json()
+    gh_user_id = int(gh_user.get("id") or 1)
+    gh_login = gh_user.get("login") or req.account_label or "github-user"
+    synthetic_install_id = -abs(gh_user_id)
+
+    repos_data = await gh_client.list_pat_repositories(pat)
+    perms_present = [r.get("permissions") for r in repos_data if isinstance(r.get("permissions"), dict)]
+    if repos_data and len(perms_present) == len(repos_data):
+        if not any(
+            p.get("push") or p.get("admin") or p.get("maintain")
+            for p in perms_present
+            if isinstance(p, dict)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "GitHub token only grants read-only access to accessible repositories. "
+                    "Grant 'Contents: Read and write' and 'Pull requests: Read and write'."
+                ),
+            )
+
+    inst = GitHubInstallation(
+        organization_id=current_org.id,
+        installation_id=synthetic_install_id,
+        account_login=gh_login,
+        account_type=gh_user.get("type") or "User",
+        permissions={"contents": "write", "pull_requests": "write"},
+        auth_type="pat",
+        access_token=pat,
+        target_id=gh_user_id,
+    )
+    await GitHubInstallationRepository().upsert(inst)
+
+    await UserRepository().update(
+        current_user.id,
+        {"github_user_id": str(gh_user_id), "github_username": gh_login},
+    )
+
+    synced = await _upsert_repositories_batch(
+        current_org.id,
+        synthetic_install_id,
+        repos_data,
+        prune_stale=True,
+    )
+
+    await AuditRepository().log_action(
+        organization_id=current_org.id,
+        user_id=current_user.id,
+        task_id="system",
+        actor_type="user",
+        actor_id=current_user.id,
+        action="GITHUB_PAT_CONNECTED",
+        resource=f"github:{gh_login}",
+        result="SUCCESS",
+        details={"synced_count": len(synced)},
+    )
+    return {
+        "installation": _serialize_installation(inst),
+        "synced_count": len(synced),
+        "repositories": synced,
+    }
 
 
 @router.get("/installations")
 async def list_installations(
+    current_org: Organization = Depends(get_current_organization),
+):
+    """List workspace GitHub connections without exposing stored credentials."""
+    insts = await GitHubInstallationRepository().list_by_org(current_org.id)
+    return [_serialize_installation(i) for i in insts]
+
+
+@router.post("/installations/{installation_id}/sync")
+async def sync_installation(
+    installation_id: int,
+    membership=Depends(require_org_role(OrganizationRole.OWNER, OrganizationRole.ADMIN, OrganizationRole.MEMBER)),
+    current_user: User = Depends(get_current_user),
+    current_org: Organization = Depends(get_current_organization),
+    _: None = Depends(rate_limit_sensitive),
+):
+    """Sync repositories for a specific workspace installation with full pagination."""
+    inst_repo = GitHubInstallationRepository()
+    inst = await inst_repo.get_by_installation_id(installation_id, organization_id=current_org.id)
+    if not inst:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="GitHub installation not found.")
+
+    gh_client = GitHubAppClient()
+    if inst.auth_type == "pat":
+        if not inst.access_token:
+            raise GitHubIntegrationError("Stored PAT credential is missing; please reconnect GitHub.")
+        repos_data = await gh_client.list_pat_repositories(inst.access_token)
+    else:
+        repos_data = await gh_client.list_repositories(inst.installation_id)
+
+    synced = await _upsert_repositories_batch(
+        current_org.id,
+        inst.installation_id,
+        repos_data,
+        prune_stale=True,
+    )
+
+    return {"synced_count": len(synced), "repositories": synced}
+
+
+@router.delete("/installations/{installation_id}")
+async def disconnect_installation(
+    installation_id: int,
+    membership=Depends(require_org_role(OrganizationRole.OWNER, OrganizationRole.ADMIN)),
     current_user: User = Depends(get_current_user),
     current_org: Organization = Depends(get_current_organization),
 ):
-    """List GitHub App installations for the authenticated organization (from MongoDB)."""
-    gh_install_repo = GitHubInstallationRepository()
-    installations = await gh_install_repo.list_by_org(current_org.id)
-    return [
-        {
-            "installation_id": inst.installation_id,
-            "account_login": inst.account_login,
-            "account_type": inst.account_type,
-        }
-        for inst in installations
-    ]
-
-
-@router.get("/repositories")
-async def list_repositories(
-    installation_id: Optional[int] = None,
-    current_user: User = Depends(get_current_user),
-    current_org: Organization = Depends(get_current_organization),
-):
-    """List GitHub repositories — returns tenant-scoped repos from MongoDB (not raw GitHub API)."""
+    """Remove GitHub connection and its synced repository metadata (OWNER/ADMIN only)."""
+    inst_repo = GitHubInstallationRepository()
     repo_repo = RepositoryRepository()
-    repos = await repo_repo.list_by_org(current_org.id)
-    # Return in GitHub API-compatible format for backward compat with existing frontend
-    return [
-        {
-            "id": r.github_repo_id,
-            "name": r.name,
-            "full_name": r.full_name,
-            "private": r.is_private,
-            "default_branch": r.default_branch,
-            "clone_url": r.clone_url,
-            "html_url": f"https://github.com/{r.full_name}",
-            "description": r.description or "",
-            "language": getattr(r, "language", None),
-            "indexing_status": r.indexing_status,
-        }
-        for r in repos
-    ]
 
+    inst = await inst_repo.get_by_installation_id(installation_id, organization_id=current_org.id)
+    if not inst:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="GitHub installation not found.")
 
-@router.post("/sync")
-async def github_sync(
-    current_user: User = Depends(get_current_user),
-    current_org: Organization = Depends(get_current_organization),
-):
-    """Sync repositories from GitHub App into MongoDB for this organization."""
-    gh_install_repo = GitHubInstallationRepository()
-    repo_repo = RepositoryRepository()
-    client = GitHubAppClient()
+    await repo_repo.delete_by_installation(current_org.id, inst.installation_id)
+    await inst_repo.delete_by_installation_and_org(inst.installation_id, current_org.id)
 
-    installations = await gh_install_repo.list_by_org(current_org.id)
-    if not installations:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="No GitHub account connected for this workspace. Please connect your GitHub account first."
-        )
-
-    synced = []
-    for inst in installations:
-        gh_repos = []
-        if getattr(inst, "auth_type", "app") == "pat" and inst.access_token:
-            # Sync via PAT with full pagination (no hardcoded limit)
-            page = 1
-            async with httpx.AsyncClient() as http:
-                while True:
-                    resp = await http.get(
-                        "https://api.github.com/user/repos",
-                        headers={
-                            "Authorization": f"Bearer {inst.access_token}",
-                            "Accept": "application/vnd.github.v3+json",
-                            "User-Agent": "AegisCode-App",
-                        },
-                        params={
-                            "per_page": 100,
-                            "page": page,
-                            "sort": "updated",
-                            "affiliation": "owner,collaborator,organization_member"
-                        },
-                        timeout=15.0,
-                    )
-                    if resp.status_code != 200:
-                        break
-                    pdata = resp.json()
-                    if not pdata or not isinstance(pdata, list):
-                        break
-                    gh_repos.extend(pdata)
-                    if len(pdata) < 100:
-                        # Last page
-                        break
-                    page += 1
-        elif client.is_configured:
-            gh_repos = await client.list_repositories(inst.installation_id)
-
-        for repo_data in gh_repos:
-            repo = await repo_repo.upsert_from_github(
-                organization_id=current_org.id,
-                github_installation_id=inst.installation_id,
-                repo_data=repo_data,
-            )
-            synced.append(repo)
-
-    return {"synced_count": len(synced), "installation_id": installations[0].installation_id if installations else None}
+    await AuditRepository().log_action(
+        organization_id=current_org.id,
+        user_id=current_user.id,
+        task_id="system",
+        actor_type="user",
+        actor_id=current_user.id,
+        action="GITHUB_DISCONNECTED",
+        resource=f"installation:{installation_id}",
+        result="SUCCESS",
+    )
+    return {"status": "disconnected", "installation_id": installation_id}
 
 
 @router.post("/webhooks")
 async def github_webhook(
     request: Request,
-    x_github_event: str = Header("ping", alias="X-GitHub-Event"),
-    x_hub_signature_256: str = Header("", alias="X-Hub-Signature-256")
+    x_github_event: str = Header(..., alias="X-GitHub-Event"),
+    x_hub_signature_256: Optional[str] = Header(default=None, alias="X-Hub-Signature-256"),
+    x_github_delivery: Optional[str] = Header(default=None, alias="X-GitHub-Delivery"),
+    _: None = Depends(rate_limit_sensitive),
 ):
-    """Receive and securely process incoming GitHub App webhooks."""
-    body_bytes = await request.body()
+    """Receive and verify GitHub webhook deliveries with HMAC-SHA256 & replay defense."""
+    settings = get_settings()
+    body = await request.body()
     try:
-        verify_github_signature(body_bytes, x_hub_signature_256)
-    except Exception as exc:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+        verify_github_signature(
+            payload=body,
+            signature=x_hub_signature_256 or "",
+            secret=settings.GITHUB_WEBHOOK_SECRET or "",
+        )
+    except SecurityBlockError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=exc.message)
 
-    payload = await request.json()
-    result = await handle_github_webhook_event(x_github_event, payload)
-    return result
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid JSON webhook payload.") from exc
+
+    return await handle_github_webhook_event(
+        event_type=x_github_event,
+        payload=payload,
+        delivery_id=x_github_delivery,
+    )

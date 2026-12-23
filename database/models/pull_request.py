@@ -17,6 +17,7 @@ class PullRequest(MongoBaseModel):
     branch: Optional[str] = None
     head_branch: str = "main"
     base_branch: str = "main"
+    commit_sha: Optional[str] = None
     state: str = "open"
     status: str = "open"  # open | merged | closed
     files_changed: list[str] = []

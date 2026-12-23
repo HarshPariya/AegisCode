@@ -1,99 +1,141 @@
+"""Server-Sent Events (SSE) live task timeline streaming with strict JWT & tenant checks."""
 import asyncio
 import json
-from typing import AsyncGenerator, Optional
-from fastapi import APIRouter, HTTPException, Depends, Query, status
-from fastapi.responses import StreamingResponse
-from database.models.user import User
-from database.repositories.task_repository import TaskRepository
-from database.repositories.user_repository import UserRepository, OrganizationRepository
-from packages.shared.auth import decode_access_token
-from services.api.dependencies import get_optional_current_user
+from typing import Optional
 
-router = APIRouter(prefix="/api/tasks", tags=["Realtime Events"])
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
+
+from database.repositories.telemetry_repository import (
+    AgentRunRepository,
+    RevokedTokenRepository,
+    ToolCallRepository,
+)
+from database.repositories.task_repository import TaskRepository
+from database.repositories.user_repository import MembershipRepository, OrganizationRepository, UserRepository
+from packages.shared.auth import decode_access_token
+from packages.shared.constants import TERMINAL_TASK_STATUSES
+from packages.shared.errors import AuthError
+from packages.shared.logging import redact_dict
+
+router = APIRouter(prefix="/api/tasks", tags=["Events"])
+
+
+async def _authenticate_sse(
+    request: Request, token: Optional[str], requested_org_id: Optional[str] = None
+) -> tuple[str, str]:
+    raw_token = token
+    if not raw_token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            raw_token = auth_header[len("Bearer "):].strip()
+
+    if not raw_token:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing authentication token.")
+
+    try:
+        claims = decode_access_token(raw_token)
+    except AuthError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=exc.message)
+
+    jti = claims.get("jti")
+    if jti and await RevokedTokenRepository().is_revoked(jti):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Session token has been revoked.")
+
+    user = await UserRepository().get_by_id(claims["sub"])
+    if not user or not user.is_active:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User inactive or not found.")
+
+    explicit_org_id = (requested_org_id or request.headers.get("X-Organization-Id") or "").strip()
+    if explicit_org_id:
+        org = await OrganizationRepository().get_by_id(explicit_org_id)
+        if org and (org.owner_id == user.id or await MembershipRepository().get_membership(org.id, user.id)):
+            return user.id, org.id
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not belong to the requested workspace organization.",
+        )
+
+    org_id = claims.get("org_id")
+    if org_id:
+        org = await OrganizationRepository().get_by_id(org_id)
+        if org and (org.owner_id == user.id or await MembershipRepository().get_membership(org.id, user.id)):
+            return user.id, org.id
+
+    orgs = await OrganizationRepository().list({"owner_id": user.id}, limit=1)
+    if orgs:
+        return user.id, orgs[0].id
+    mems = await MembershipRepository().list({"user_id": user.id}, limit=1)
+    if mems:
+        return user.id, mems[0].organization_id
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="No active organization workspace.")
 
 
 @router.get("/{task_id}/events/stream")
 async def stream_task_events(
     task_id: str,
-    token: Optional[str] = Query(None),
-    current_user: Optional[User] = Depends(get_optional_current_user),
+    request: Request,
+    token: Optional[str] = Query(default=None),
+    org_id: Optional[str] = Query(default=None),
 ):
-    """Stream live task events via Server-Sent Events (SSE) with query token or header authentication."""
-    org_id = None
-    user = current_user
-
-    if token:
-        try:
-            payload = decode_access_token(token)
-            user_id = payload.get("sub")
-            org_id = payload.get("org_id")
-            if user_id and not user:
-                user_repo = UserRepository()
-                user = await user_repo.get_by_id(user_id)
-        except Exception:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or expired stream token"
-            )
-
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing authentication for stream"
-        )
-
-    if not org_id:
-        org_repo = OrganizationRepository()
-        orgs = await org_repo.list({"owner_id": user.id}, limit=1)
-        if orgs:
-            org_id = orgs[0].id
-
+    """Stream real task events over SSE until task reaches a terminal or awaiting-approval state."""
+    _, active_org_id = await _authenticate_sse(request, token, org_id)
     task_repo = TaskRepository()
-    task = await task_repo.get_by_id(task_id, organization_id=org_id)
+    task = await task_repo.get_by_id(task_id, organization_id=active_org_id)
     if not task:
-        raise HTTPException(status_code=404, detail="Task not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found.")
 
-    async def event_generator() -> AsyncGenerator[str, None]:
-        last_event_count = 0
-        poll_intervals = 0
-        max_polls = 120  # Stream for up to ~2 minutes or until completed/failed
+    terminal_values = {s.value for s in TERMINAL_TASK_STATUSES}
 
-        while poll_intervals < max_polls:
-            events = await task_repo.list_events(task_id, limit=100)
-            if len(events) > last_event_count:
-                new_events = events[last_event_count:]
-                for ev in new_events:
+    async def event_generator():
+        last_seen = 0
+        last_sig = None
+        run_repo = AgentRunRepository()
+        tool_repo = ToolCallRepository()
+        for _ in range(720):
+            if await request.is_disconnected():
+                break
+
+            events = await task_repo.list_events(task_id, organization_id=active_org_id, limit=500)
+            if len(events) > last_seen:
+                for ev in events[last_seen:]:
                     payload = {
-                        "event_id": ev.id,
+                        "id": ev.id,
                         "task_id": ev.task_id,
+                        "run_id": ev.run_id,
                         "type": ev.type,
                         "actor": ev.actor,
                         "status": ev.status,
-                        "metadata": ev.metadata,
-                        "timestamp": ev.timestamp.isoformat()
+                        "metadata": redact_dict(ev.metadata or {}),
+                        "timestamp": ev.timestamp.isoformat() if ev.timestamp else None,
                     }
                     yield f"data: {json.dumps(payload)}\n\n"
-                last_event_count = len(events)
+                last_seen = len(events)
 
-            # Check if task reached final terminal state
-            current_task = await task_repo.get_by_id(task_id, organization_id=org_id)
-            task_status_val = getattr(current_task.status, "value", current_task.status) if current_task else None
-            if task_status_val in {"COMPLETED", "FAILED", "CANCELLED", "BLOCKED"}:
-                terminal_event = {
+            runs, tools = await asyncio.gather(
+                run_repo.list_by_task(task_id, active_org_id, limit=100),
+                tool_repo.list_by_task(task_id, active_org_id, limit=200),
+            )
+            sig = (tuple((r.id, r.status) for r in runs), len(tools))
+            if sig != last_sig and last_sig is not None:
+                yield f"data: {json.dumps({'type': 'telemetry.updated', 'task_id': task_id, 'runs': len(runs), 'tools': len(tools)})}\n\n"
+            last_sig = sig
+
+            latest = await task_repo.get_by_id(task_id, organization_id=active_org_id)
+            cur_val = getattr(latest.status, "value", str(latest.status)) if latest else None
+            if cur_val in terminal_values:
+                done_payload = {
                     "event_id": "terminal",
                     "task_id": task_id,
                     "type": "task.stream.finished",
                     "actor": "system",
-                    "status": task_status_val,
-                    "metadata": {}
+                    "status": cur_val,
+                    "metadata": {},
                 }
-                yield f"data: {json.dumps(terminal_event)}\n\n"
+                yield f"data: {json.dumps(done_payload)}\n\n"
                 break
 
-            # Heartbeat ping to keep connection alive
-            yield ": ping\n\n"
-            await asyncio.sleep(1.0)
-            poll_intervals += 1
+            await asyncio.sleep(0.75)
 
     return StreamingResponse(
         event_generator(),
@@ -101,6 +143,6 @@ async def stream_task_events(
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
-            "X-Accel-Buffering": "no"
-        }
+            "X-Accel-Buffering": "no",
+        },
     )

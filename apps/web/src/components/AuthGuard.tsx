@@ -1,29 +1,26 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { getToken } from "@/lib/api";
 
+const PUBLIC_ROUTES = new Set(["/", "/login", "/signup"]);
+
 export function AuthGuard({ children }: { children: React.ReactNode }) {
-  const pathname = usePathname();
+  const pathname = usePathname() || "/";
   const router = useRouter();
-  const [authorized, setAuthorized] = useState<boolean>(() => {
-    if (typeof window === "undefined") return true;
-    if (pathname === "/" || pathname === "/login") return true;
-    return !!getToken();
-  });
+  const [authorized, setAuthorized] = useState<boolean>(() =>
+    PUBLIC_ROUTES.has(pathname),
+  );
 
   useEffect(() => {
     const token = getToken();
-
-    // Landing page is public: viewable by everyone (both authenticated and guests)
     if (pathname === "/") {
       setAuthorized(true);
       return;
     }
 
-    // Login page is accessible to unauthenticated users; if already logged in, redirect
-    if (pathname === "/login") {
+    if (pathname === "/login" || pathname === "/signup") {
       if (token) {
         router.replace("/dashboard");
       }
@@ -31,7 +28,6 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
       return;
     }
 
-    // Protected pages: require authentication token
     if (!token) {
       setAuthorized(false);
       router.replace(`/login?redirect=${encodeURIComponent(pathname)}`);
@@ -40,19 +36,22 @@ export function AuthGuard({ children }: { children: React.ReactNode }) {
     }
   }, [pathname, router]);
 
-  if (pathname === "/login") {
+  if (pathname === "/login" || pathname === "/signup") {
     return <>{children}</>;
   }
 
-  // Hide protected content until authentication token is validated
-  if (!authorized) {
+  if (!authorized && pathname !== "/") {
     return (
-      <div className="min-h-[70vh] flex flex-col items-center justify-center space-y-3">
-        <div className="h-8 w-8 animate-spin rounded-full border-2 border-brand-400 border-t-transparent" />
-        <p className="text-xs text-slate-400 font-mono">Verifying developer credentials...</p>
+      <div className="min-h-screen bg-[#080b11] flex items-center justify-center">
+        <div className="flex flex-col items-center gap-3 text-slate-400">
+          <div className="h-8 w-8 rounded-full border-2 border-cyan-500/30 border-t-cyan-400 animate-spin" />
+          <span className="text-xs font-mono uppercase tracking-wider">Verifying session...</span>
+        </div>
       </div>
     );
   }
 
   return <>{children}</>;
 }
+
+export default AuthGuard;

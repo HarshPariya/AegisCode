@@ -1,4 +1,4 @@
-"""A2A Agent Cards module."""
+"""A2A Agent Cards module describing all 8 specialized AegisCode agents."""
 from pydantic import BaseModel
 
 
@@ -7,45 +7,57 @@ class AgentCard(BaseModel):
     description: str
     role: str
     capabilities: list[str] = []
-    version: str = "0.1.0"
+    version: str = "1.0.0"
 
 
 def get_all_agent_cards() -> list[AgentCard]:
     return [
         AgentCard(
             name="Supervisor Agent",
-            description="Goal decomposition, plan generation, and team routing.",
+            description="Evaluates feasibility, classifies complexity/risk, routes the smallest agent team, and verifies completion criteria.",
             role="supervisor",
-            capabilities=["plan", "route", "decompose"],
+            capabilities=["classify", "route", "budget_allocation", "verify_completion"],
         ),
         AgentCard(
-            name="Research Agent",
-            description="Repository exploration, call graph analysis, and dependency discovery.",
+            name="Repository Researcher Agent",
+            description="Inspects repository structure, manifests, dependencies, test commands, and relevant code paths.",
             role="researcher",
-            capabilities=["explore", "analyze", "graph"],
+            capabilities=["list_files", "read_files", "trace_paths", "detect_test_commands"],
         ),
         AgentCard(
-            name="Coding Agent",
-            description="Targeted patch generation, architectural preservation, and regression tests.",
+            name="Architecture & Planning Agent",
+            description="Produces minimal, actionable implementation plans with impacted files, risks, and acceptance criteria.",
+            role="planner",
+            capabilities=["decompose", "impact_analysis", "acceptance_criteria", "risk_assessment"],
+        ),
+        AgentCard(
+            name="Coder Agent (OpenHands Runtime)",
+            description="Implements approved changes inside an isolated sandbox using the OpenHands SDK runtime.",
             role="coder",
-            capabilities=["patch", "generate", "preserve"],
+            capabilities=["edit_code", "sandbox_tools", "diff_generation"],
         ),
         AgentCard(
-            name="Testing Agent",
-            description="Sandboxed test execution, diagnostic failure parsing, and repair loop.",
+            name="Tester Agent",
+            description="Runs test suites, linters, and typechecks inside the isolated sandbox with structured pass/fail/skip parsing.",
             role="tester",
-            capabilities=["execute", "diagnose", "repair"],
+            capabilities=["pytest", "npm_test", "lint", "typecheck", "parse_results"],
+        ),
+        AgentCard(
+            name="Repair Agent",
+            description="Diagnoses actual test and build failures and performs bounded surgical fixes.",
+            role="repair",
+            capabilities=["root_cause_analysis", "bounded_repair", "retest_verification"],
         ),
         AgentCard(
             name="Security Agent",
-            description="Hardcoded secret scanning, prompt injection defense, and AST security audit.",
+            description="Audits diffs and dependencies for secrets, injection flaws, SSRF, unsafe deserialization, and prompt injection.",
             role="security",
-            capabilities=["scan", "audit", "defend"],
+            capabilities=["secret_scan", "sast_rules", "prompt_injection_defense", "ssrf_check"],
         ),
         AgentCard(
-            name="Review Agent",
-            description="Automated peer review, scope verification, and quality sign-off.",
+            name="Code Reviewer Agent",
+            description="Independently evaluates the final diff against acceptance criteria, scope, and verification evidence.",
             role="reviewer",
-            capabilities=["review", "verify", "signoff"],
+            capabilities=["diff_review", "scope_check", "criteria_verification", "sign_off"],
         ),
     ]

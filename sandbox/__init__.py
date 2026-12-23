@@ -1,62 +1,56 @@
-"""Sandbox execution engine package."""
+"""Sandbox execution engine factory with fail-closed production enforcement."""
 import shutil
 from packages.config.settings import get_settings
-from sandbox.interface.base import SandboxProvider, SandboxExecutionResult
-from sandbox.local.process_sandbox import LocalProcessSandbox
+from packages.shared.errors import SecurityBlockError
+from sandbox.interface.base import SandboxExecutionResult, SandboxProvider
 from sandbox.local.docker_sandbox import LocalDockerSandbox
-from sandbox.remote.remote_sandbox import RemoteSandboxProvider
-from sandbox.remote.e2b_sandbox import E2BSandboxProvider
+from sandbox.local.process_sandbox import LocalProcessSandbox
 from sandbox.policy import validate_sandbox_command
+from sandbox.remote.e2b_sandbox import E2BSandboxProvider
 
 
-def get_sandbox_provider() -> SandboxProvider:
-    """Factory returning the configured SandboxProvider.
+def get_sandbox_provider(allow_network_override: bool | None = None) -> SandboxProvider:
+    """Resolve configured SandboxProvider.
 
-    Provider resolution order:
-    1. SANDBOX_PROVIDER=e2b         → E2BSandboxProvider (production cloud sandbox)
-    2. SANDBOX_PROVIDER=remote      → RemoteSandboxProvider (generic remote stub)
-    3. SANDBOX_PROVIDER=local_docker → LocalDockerSandbox (containerized local)
-    4. SANDBOX_PROVIDER=local_process → LocalProcessSandbox (dev only)
-
-    Production enforcement:
-    - In production mode (ENVIRONMENT=production), ONLY e2b or remote are allowed.
-    - local_process is NEVER used in production.
-    - If production sandbox is unavailable, fail CLOSED (raise SecurityBlockError).
+    Production mode (`ENVIRONMENT=production`) fails closed unless E2B cloud micro-VM
+    isolation is explicitly configured with a valid API key.
     """
     settings = get_settings()
+    allow_net = (
+        allow_network_override
+        if allow_network_override is not None
+        else settings.SANDBOX_ALLOW_NETWORK
+    )
 
-    # --- E2B cloud sandbox (production-preferred) ---
-    if settings.SANDBOX_PROVIDER == "e2b":
+    if settings.is_production:
+        if settings.SANDBOX_PROVIDER != "e2b" or not settings.resolved_sandbox_api_key:
+            raise SecurityBlockError(
+                "Production requires SANDBOX_PROVIDER=e2b and E2B_API_KEY/SANDBOX_API_KEY. "
+                "Failing closed to protect control-plane host."
+            )
         return E2BSandboxProvider(
             template=settings.E2B_TEMPLATE,
             timeout_seconds=settings.SANDBOX_TIMEOUT_SECONDS,
-            allow_internet=settings.SANDBOX_ALLOW_INTERNET,
+            allow_internet=allow_net,
         )
 
-    # --- Generic remote provider stub ---
-    if settings.SANDBOX_PROVIDER == "remote":
-        return RemoteSandboxProvider()
-
-    # --- Production enforcement: no local execution ---
-    if settings.is_production:
-        # Auto-select E2B if E2B_API_KEY is present in production
-        if settings.E2B_API_KEY:
-            return E2BSandboxProvider(
-                template=settings.E2B_TEMPLATE,
-                timeout_seconds=settings.SANDBOX_TIMEOUT_SECONDS,
-                allow_internet=settings.SANDBOX_ALLOW_INTERNET,
+    if settings.SANDBOX_PROVIDER == "e2b":
+        if not settings.resolved_sandbox_api_key:
+            raise SecurityBlockError(
+                "SANDBOX_PROVIDER=e2b configured without E2B_API_KEY / SANDBOX_API_KEY."
             )
-        # Enforce containerized sandbox (fails closed if Docker daemon unavailable)
+        return E2BSandboxProvider(
+            template=settings.E2B_TEMPLATE,
+            timeout_seconds=settings.SANDBOX_TIMEOUT_SECONDS,
+            allow_internet=allow_net,
+        )
+
+    if settings.SANDBOX_PROVIDER == "local_docker":
         return LocalDockerSandbox(image=settings.SANDBOX_DOCKER_IMAGE)
 
-    # --- Development mode: Docker if available, else process ---
-    if settings.SANDBOX_PROVIDER in ("local_docker", "docker"):
-        return LocalDockerSandbox(image=settings.SANDBOX_DOCKER_IMAGE)
-
-    if settings.SANDBOX_PROVIDER in ("local_process", "process"):
+    if settings.SANDBOX_PROVIDER == "local_process":
         return LocalProcessSandbox()
 
-    # Auto-detect in development: prefer Docker, fallback to process
     return (
         LocalDockerSandbox(image=settings.SANDBOX_DOCKER_IMAGE)
         if shutil.which("docker")
@@ -69,7 +63,6 @@ __all__ = [
     "SandboxExecutionResult",
     "LocalProcessSandbox",
     "LocalDockerSandbox",
-    "RemoteSandboxProvider",
     "E2BSandboxProvider",
     "validate_sandbox_command",
     "get_sandbox_provider",

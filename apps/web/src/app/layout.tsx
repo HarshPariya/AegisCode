@@ -27,6 +27,10 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en" className="dark">
+      <head>
+        <link rel="preconnect" href="https://accounts.google.com" crossOrigin="anonymous" />
+        <link rel="dns-prefetch" href="https://accounts.google.com" />
+      </head>
       <body className="min-h-screen bg-background flex flex-col antialiased selection:bg-brand-500/20 selection:text-brand-400">
         <Navigation />
         <main className="flex-1 w-full">

@@ -1,7 +1,17 @@
 """Global pytest fixtures and configuration for AegisCode test suite."""
 import asyncio
+import os
+
+# Isolate automated test runs from the live operational MongoDB database
+# so external/deployed workers can never race with test fixture tasks.
+os.environ["ENVIRONMENT"] = "test"
+os.environ["MONGODB_DATABASE"] = os.environ.get("TEST_MONGODB_DATABASE") or "aegiscode_test"
+
 import pytest
+from packages.config.settings import get_settings
 from database.connection import init_database, close_database
+
+get_settings.cache_clear()
 
 @pytest.fixture(scope="session")
 def event_loop():

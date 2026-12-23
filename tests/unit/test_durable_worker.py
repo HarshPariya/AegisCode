@@ -1,10 +1,7 @@
-"""Unit tests for DurableWorker lease locking, claiming, and crash recovery."""
-import uuid
-from datetime import datetime, timezone, timedelta
 import pytest
+from datetime import datetime, timedelta, timezone
 from database.models.task import Task
 from database.repositories.task_repository import TaskRepository
-from database.connection import get_database
 from packages.shared.constants import TaskStatus
 from services.worker.main import DurableWorker, LEASE_TIMEOUT_SECONDS
 
@@ -12,69 +9,65 @@ from services.worker.main import DurableWorker, LEASE_TIMEOUT_SECONDS
 @pytest.mark.asyncio
 async def test_durable_worker_claim_and_release():
     task_repo = TaskRepository()
-    uid = uuid.uuid4().hex[:6]
+    worker = DurableWorker(worker_id="worker-unit-test-1")
 
-    # Create a task in QUEUED status
     task = Task(
-        organization_id=f"org-{uid}",
-        user_id=f"user-{uid}",
-        repository_id=f"repo-{uid}",
-        title="Durable Worker Test Task",
-        description="Verify atomic claiming and lease management.",
+        organization_id="org-worker-unit",
+        user_id="usr-worker-unit",
+        repository_id="repo-worker-unit",
+        title="Worker unit lease test",
+        description="Test atomic claiming and releasing of tasks",
         status=TaskStatus.QUEUED,
     )
-    saved = await task_repo.create(task)
+    created = await task_repo.create(task)
 
-    worker_a = DurableWorker(worker_id=f"worker-a-{uid}")
-    worker_b = DurableWorker(worker_id=f"worker-b-{uid}")
+    try:
+        claimed = await worker.claim_next_task(task_id=created.id)
+        assert claimed is not None
+        assert claimed.id == created.id
+        assert claimed.locked_by == "worker-unit-test-1"
+        assert claimed.heartbeat_at is not None
 
-    # Worker A claims the task
-    claimed_a = await worker_a.claim_next_task(saved.id)
-    assert claimed_a is not None
-    assert claimed_a.id == saved.id
-    assert claimed_a.locked_by == worker_a.worker_id
-    assert claimed_a.heartbeat_at is not None
+        worker2 = DurableWorker(worker_id="worker-unit-test-2")
+        claimed_again = await worker2.claim_next_task(task_id=created.id)
+        assert claimed_again is None
 
-    # Worker B tries to claim — must be None (mutual exclusion)
-    claimed_b = await worker_b.claim_next_task(saved.id)
-    assert claimed_b is None
+        await worker.release_task(created.id)
+        released = await task_repo.get_by_id(created.id, organization_id="org-worker-unit")
+        assert released.locked_by is None
+        assert released.heartbeat_at is None
 
-    # Worker A releases the task
-    await worker_a.release_task(saved.id)
-
-    # Re-check database state
-    db = await get_database()
-    raw = await db.get_collection("tasks").find_one({"_id": saved.id})
-    assert raw["locked_by"] is None
+        claimed_by_2 = await worker2.claim_next_task(task_id=created.id)
+        assert claimed_by_2 is not None
+        assert claimed_by_2.locked_by == "worker-unit-test-2"
+    finally:
+        await task_repo.delete(created.id)
 
 
 @pytest.mark.asyncio
 async def test_durable_worker_crash_recovery_stale_lease():
     task_repo = TaskRepository()
-    uid = uuid.uuid4().hex[:6]
+    crashed_time = datetime.now(timezone.utc) - timedelta(seconds=LEASE_TIMEOUT_SECONDS + 60)
 
-    # Create an interrupted in-progress task with an expired heartbeat (simulating crashed worker)
-    stale_heartbeat = datetime.now(timezone.utc) - timedelta(seconds=LEASE_TIMEOUT_SECONDS + 30)
-    task = Task(
-        organization_id=f"org-{uid}",
-        user_id=f"user-{uid}",
-        repository_id=f"repo-{uid}",
-        title="Crashed Worker Recovery Task",
-        description="Verify crash recovery picks up orphaned tasks.",
-        status=TaskStatus.CODING,
-        locked_by="crashed-worker-999",
-        heartbeat_at=stale_heartbeat,
+    orphaned_task = Task(
+        organization_id="org-crash-recovery",
+        user_id="usr-crash-recovery",
+        repository_id="repo-crash-recovery",
+        title="Orphaned Implementation Task",
+        description="Simulates worker dying mid-execution leaving stale lease",
+        status=TaskStatus.IMPLEMENTATION,
+        locked_by="dead-worker-999",
+        locked_at=crashed_time,
+        heartbeat_at=crashed_time,
     )
-    saved = await task_repo.create(task)
+    created = await task_repo.create(orphaned_task)
 
-    # New worker comes online
-    recovery_worker = DurableWorker(worker_id=f"recovery-worker-{uid}")
-
-    # Recovery worker should reclaim the orphaned task
-    recovered = await recovery_worker.claim_next_task(saved.id)
-    assert recovered is not None
-    assert recovered.id == saved.id
-    assert recovered.locked_by == recovery_worker.worker_id
-
-    # Clean up
-    await recovery_worker.release_task(saved.id)
+    try:
+        survivor_worker = DurableWorker(worker_id="survivor-worker-001")
+        recovered = await survivor_worker.claim_next_task(task_id=created.id)
+        assert recovered is not None
+        assert recovered.id == created.id
+        assert recovered.locked_by == "survivor-worker-001"
+        assert recovered.heartbeat_at > crashed_time
+    finally:
+        await task_repo.delete(created.id)
